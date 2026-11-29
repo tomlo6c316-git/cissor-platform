@@ -4,7 +4,7 @@ App 使用 Google Drive API 直接存取指定的私人資料夾。相片功能�
 
 ## 指定資料夾
 
-目前 app 預設資料夾為 `12qt7Y_EdsT58hSy-zlU6quJtJySfQL7_`（使用者提供的資料夾）。若要日後更換，可在 Streamlit Secrets 加入 `drive_folder_id`，填入資料夾 ID 或完整 Drive 資料夾網址。
+目前 app 預設資料夾為 `1TIsRB_0KxyjBj1Idpba3S2_dwJa21wU8`（使用者提供的資料夾）。若要日後更換，可在 Streamlit Secrets 加入 `drive_folder_id`，填入資料夾 ID 或完整 Drive 資料夾網址。
 
 ## 建立 Drive 服務帳戶
 
@@ -14,7 +14,7 @@ App 使用 Google Drive API 直接存取指定的私人資料夾。相片功能�
 4. 在部署 Streamlit app 的 **App settings → Secrets** 加入以下 TOML 設定，將方括號內內容換成服務帳戶 JSON 的對應值：
 
 ```toml
-drive_folder_id = "12qt7Y_EdsT58hSy-zlU6quJtJySfQL7_"
+drive_folder_id = "1TIsRB_0KxyjBj1Idpba3S2_dwJa21wU8"
 
 [gcp_service_account]
 type = "service_account"

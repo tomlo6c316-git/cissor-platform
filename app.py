@@ -289,7 +289,7 @@ def get_drive_service(service_account_json):
 
 
 def configured_drive_folder_id():
-    raw = str(st.secrets.get("drive_folder_id", "12qt7Y_EdsT58hSy-zlU6quJtJySfQL7_")).strip()
+    raw = str(st.secrets.get("drive_folder_id", "1TIsRB_0KxyjBj1Idpba3S2_dwJa21wU8")).strip()
     match = re.search(r"/folders/([A-Za-z0-9_-]+)", raw)
     return match.group(1) if match else raw
 
