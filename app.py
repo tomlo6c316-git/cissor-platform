@@ -8,6 +8,12 @@ GAS_URL = st.secrets["gas_url"]
 API_TOKEN = st.secrets["api_token"]
 
 
+def normalize_owner_no(val):
+    """統一格式化 Owner No. 用於比對（去空白、轉大寫；空白或 N/A 視為無編號）。"""
+    s = str(val).strip().upper()
+    return "" if s in ("", "N/A", "NONE", "NAN") else s
+
+
 @st.cache_data(ttl=60)
 def get_worksheet_names():
     resp = requests.get(GAS_URL, params={"token": API_TOKEN}, timeout=20)
@@ -105,13 +111,22 @@ if df is None:
     st.warning(f"工作表「{selected_ws}」找不到 `Permit No.` 表頭，請選擇其他工作表。")
     st.stop()
 
+owner_col = "Owner No."
+in_site_col = "In Site Y(位置) / X"
+exp_status_col = "Exp. In a month"
+
 active_df = df[
-    (df.get("Owner No.", "").astype(str).str.strip() != "")
+    (df.get(owner_col, "").astype(str).str.strip() != "")
     | (df.get("S/N", "").astype(str).str.strip() != "")
 ]
 
-in_site_col = "In Site Y(位置) / X"
-exp_status_col = "Exp. In a month"
+# 建立現有 Owner No. 對照表：{標準化 Owner No.: _sheet_row}
+existing_owners = {}
+if owner_col in df.columns:
+    for _, r in df.iterrows():
+        norm_id = normalize_owner_no(r[owner_col])
+        if norm_id:
+            existing_owners[norm_id] = int(r["_sheet_row"])
 
 col1, col2, col3, col4 = st.columns(4)
 col1.metric("總記錄數", len(active_df))
@@ -124,7 +139,7 @@ if "Remark" in active_df.columns:
 
 st.divider()
 
-tab1, tab2, tab3 = st.tabs(["📱 快速單筆修改（手機適用）", "📊 整表篩選與批次修改", "➕ 新增升降台"])
+tab1, tab2, tab3 = st.tabs(["📱 快速單筆修改（手機適用）", "📊 整表篩選與批次修改", "➕ 新增 / 覆蓋升降台"])
 
 # ==================== Tab 1: 快速單筆修改 ====================
 with tab1:
@@ -149,7 +164,7 @@ with tab1:
         st.info("找不到符合條件的升降台。")
     else:
         options = filtered.apply(
-            lambda r: f"#{r.get('Permit No.', '')} | {r.get('Owner No.', '')} | {r.get('Model', '')} | 位置: {r.get('Remark', '')} (第 {r['_sheet_row']} 行)",
+            lambda r: f"#{r.get('Permit No.', '')} | {r.get(owner_col, '')} | {r.get('Model', '')} | 位置: {r.get('Remark', '')} (第 {r['_sheet_row']} 行)",
             axis=1,
         ).tolist()
 
@@ -158,13 +173,13 @@ with tab1:
         sheet_row = int(target_row["_sheet_row"])
 
         with st.form("single_edit_form"):
-            st.subheader(f"編輯 Permit #{target_row.get('Permit No.', '')}（{target_row.get('Owner No.', '')}）")
+            st.subheader(f"編輯 Permit #{target_row.get('Permit No.', '')}（{target_row.get(owner_col, '')}）")
             c1, c2 = st.columns(2)
             new_values = {}
 
             priority_fields = [
                 "Remark",
-                "In Site Y(位置) / X",
+                in_site_col,
                 "Exam. Date",
                 "Exp. Date",
                 "Certificate Number",
@@ -181,24 +196,32 @@ with tab1:
                 label = "樓層 / 位置 (Remark)" if col_name == "Remark" else col_name
                 new_values[col_name] = target_col.text_input(label, value=str(target_row[col_name]))
 
-            with st.expander("展開其他基本資料（型號、S/N、Owner 等）"):
+            with st.expander("展開其他基本資料（型號、S/N、Owner No. 等）"):
                 oc1, oc2 = st.columns(2)
                 for i, col_name in enumerate(other_fields):
                     target_col = oc1 if i % 2 == 0 else oc2
                     new_values[col_name] = target_col.text_input(col_name, value=str(target_row[col_name]))
 
             if st.form_submit_button("💾 儲存修改至 Google Sheets", type="primary", use_container_width=True):
-                updates = []
-                for col_name, new_val in new_values.items():
-                    if new_val != str(target_row[col_name]):
-                        updates.append((sheet_row, headers.index(col_name) + 1, new_val))
-
-                if updates:
-                    count = update_cells_batch(selected_ws, updates)
-                    st.success(f"✅ 已成功更新 {count} 個儲存格！")
-                    st.rerun()
+                # 檢查是否將 Owner No. 改成與其他行重複
+                new_owner_norm = normalize_owner_no(new_values.get(owner_col, ""))
+                if new_owner_norm and new_owner_norm in existing_owners and existing_owners[new_owner_norm] != sheet_row:
+                    st.error(
+                        f"❌ Owner No. `{new_values[owner_col]}` 已存在於第 {existing_owners[new_owner_norm]} 行，不能重複！"
+                        "如需覆蓋該台資料，請直接在「新增 / 覆蓋升降台」分頁輸入，或先搜尋該行編輯。"
+                    )
                 else:
-                    st.info("沒有任何內容變更。")
+                    updates = []
+                    for col_name, new_val in new_values.items():
+                        if new_val != str(target_row[col_name]):
+                            updates.append((sheet_row, headers.index(col_name) + 1, new_val))
+
+                    if updates:
+                        count = update_cells_batch(selected_ws, updates)
+                        st.success(f"✅ 已成功更新 {count} 個儲存格！")
+                        st.rerun()
+                    else:
+                        st.info("沒有任何內容變更。")
 
 # ==================== Tab 2: 整表篩選與批次修改 ====================
 with tab2:
@@ -232,28 +255,53 @@ with tab2:
     )
 
     if st.button("💾 儲存所有表格修改", type="primary"):
-        updates = []
-        for idx in view_df.index:
-            sheet_row = int(view_df.loc[idx, "_sheet_row"])
-            for col_name in headers:
-                if col_name in disabled_cols:
+        # 檢查批次修改後是否有重複的 Owner No.
+        duplicate_error = None
+        if owner_col in headers:
+            seen_in_edit = {}
+            for idx in edited_df.index:
+                s_row = int(edited_df.loc[idx, "_sheet_row"])
+                norm_id = normalize_owner_no(edited_df.loc[idx, owner_col])
+                if not norm_id:
                     continue
-                old_val = str(view_df.loc[idx, col_name])
-                new_val = str(edited_df.loc[idx, col_name])
-                if new_val != old_val:
-                    updates.append((sheet_row, headers.index(col_name) + 1, new_val))
+                if norm_id in seen_in_edit:
+                    duplicate_error = f"表格中出現重複的 Owner No.：`{edited_df.loc[idx, owner_col]}`（第 {seen_in_edit[norm_id]} 行與第 {s_row} 行）"
+                    break
+                if norm_id in existing_owners and existing_owners[norm_id] != s_row:
+                    # 確認原行不是正在被這次編輯改掉
+                    edited_rows = set(edited_df["_sheet_row"].astype(int))
+                    if existing_owners[norm_id] not in edited_rows:
+                        duplicate_error = f"Owner No. `{edited_df.loc[idx, owner_col]}` 與第 {existing_owners[norm_id]} 行重複！"
+                        break
+                seen_in_edit[norm_id] = s_row
 
-        if updates:
-            count = update_cells_batch(selected_ws, updates)
-            st.success(f"✅ 已批次更新 {count} 個儲存格！")
-            st.rerun()
+        if duplicate_error:
+            st.error(f"❌ 儲存取消：{duplicate_error}")
         else:
-            st.info("未偵測到任何修改。")
+            updates = []
+            for idx in view_df.index:
+                sheet_row = int(view_df.loc[idx, "_sheet_row"])
+                for col_name in headers:
+                    if col_name in disabled_cols:
+                        continue
+                    old_val = str(view_df.loc[idx, col_name])
+                    new_val = str(edited_df.loc[idx, col_name])
+                    if new_val != old_val:
+                        updates.append((sheet_row, headers.index(col_name) + 1, new_val))
 
-# ==================== Tab 3: 新增升降台 ====================
+            if updates:
+                count = update_cells_batch(selected_ws, updates)
+                st.success(f"✅ 已批次更新 {count} 個儲存格！")
+                st.rerun()
+            else:
+                st.info("未偵測到任何修改。")
+
+# ==================== Tab 3: 新增 / 覆蓋升降台 ====================
 with tab3:
-    with st.form("add_new_form"):
-        st.subheader(f"新增記錄至「{selected_ws}」")
+    st.info("💡 **Owner No. 唯一規則**：若輸入的 `Owner No.` 已存在於表格中，按下儲存後會**直接覆蓋該行原有資料**（留空的欄位會保留舊值，避免誤刪）。")
+
+    with st.form("add_or_overwrite_form"):
+        st.subheader(f"新增或覆蓋記錄至「{selected_ws}」")
         ac1, ac2 = st.columns(2)
         new_record = {}
         for i, col_name in enumerate(headers):
@@ -263,10 +311,33 @@ with tab3:
             default_val = "1" if col_name == "QTY" else ("Y" if col_name == in_site_col else "")
             new_record[col_name] = target_col.text_input(col_name, value=default_val, key=f"add_{col_name}")
 
-        if st.form_submit_button("➕ 新增至試算表最底行", type="primary", use_container_width=True):
-            if not new_record.get("Permit No.", "").strip() and not new_record.get("Owner No.", "").strip():
-                st.error("請至少填寫 Permit No. 或 Owner No.")
+        if st.form_submit_button("💾 儲存（重複 Owner No. 自動覆蓋）", type="primary", use_container_width=True):
+            raw_owner_no = new_record.get(owner_col, "").strip()
+            norm_owner_no = normalize_owner_no(raw_owner_no)
+
+            if not norm_owner_no and not new_record.get("Permit No.", "").strip():
+                st.error("請至少填寫 Owner No. 或 Permit No.")
+            elif norm_owner_no in existing_owners:
+                # 已存在 -> 覆蓋該行（只覆蓋有填寫的欄位，並跳過公式欄）
+                target_sheet_row = existing_owners[norm_owner_no]
+                old_row = df[df["_sheet_row"] == target_sheet_row].iloc[0]
+
+                updates = []
+                for col_name, new_val in new_record.items():
+                    if col_name == exp_status_col:
+                        continue
+                    # 覆蓋模式：有填寫內容且與舊值不同才覆蓋（避免空白欄位把原本的 S/N 或 Model 洗掉）
+                    if new_val.strip() != "" and new_val != str(old_row[col_name]):
+                        updates.append((target_sheet_row, headers.index(col_name) + 1, new_val))
+
+                if updates:
+                    count = update_cells_batch(selected_ws, updates)
+                    st.success(f"🔄 偵測到重複 Owner No. `{raw_owner_no}`，已覆蓋第 {target_sheet_row} 行（共更新 {count} 欄）！")
+                    st.rerun()
+                else:
+                    st.info(f"Owner No. `{raw_owner_no}` 已存在於第 {target_sheet_row} 行，且沒有需要更新的欄位。")
             else:
+                # 不存在 -> 新增至最底行
                 append_new_row(selected_ws, headers, new_record)
-                st.success("✅ 已成功新增一筆升降台記錄！")
+                st.success(f"✅ 已成功新增升降台 `{raw_owner_no or new_record.get('Permit No.', '')}`！")
                 st.rerun()
