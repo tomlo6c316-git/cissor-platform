@@ -1,20 +1,18 @@
 import re
-import io
-import json
+import base64
 import mimetypes
 import streamlit as st
 import pandas as pd
 import requests
 from datetime import datetime, timedelta, timezone
 from pypdf import PdfReader
-from google.oauth2 import service_account
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseUpload
 
 st.set_page_config(page_title="鈞泰升降台管理系統", page_icon="🏗️", layout="wide")
 
 GAS_URL = st.secrets["gas_url"]
 API_TOKEN = st.secrets["api_token"]
+PHOTO_GAS_URL = str(st.secrets.get("photo_gas_url", "")).strip()
+PHOTO_API_TOKEN = str(st.secrets.get("photo_api_token", "")).strip()
 
 
 def normalize_key(val):
@@ -276,16 +274,7 @@ def append_new_row(ws_name, headers, new_row_dict):
 
 
 def get_drive_configured():
-    return bool(configured_drive_folder_id() and st.secrets.get("gcp_service_account"))
-
-
-@st.cache_resource
-def get_drive_service(service_account_json):
-    credentials = service_account.Credentials.from_service_account_info(
-        json.loads(service_account_json),
-        scopes=["https://www.googleapis.com/auth/drive"],
-    )
-    return build("drive", "v3", credentials=credentials, cache_discovery=False)
+    return bool(configured_drive_folder_id() and PHOTO_GAS_URL and PHOTO_API_TOKEN)
 
 
 def configured_drive_folder_id():
@@ -294,33 +283,37 @@ def configured_drive_folder_id():
     return match.group(1) if match else raw
 
 
-def list_equipment_photos(drive_service, folder_id):
-    files = []
-    page_token = None
-    while True:
-        response = drive_service.files().list(
-            q=f"'{folder_id}' in parents and trashed = false",
-            fields="nextPageToken,files(id,name,mimeType,webViewLink,createdTime,size)",
-            pageSize=1000,
-            pageToken=page_token,
-            supportsAllDrives=True,
-            includeItemsFromAllDrives=True,
-        ).execute()
-        files.extend(response.get("files", []))
-        page_token = response.get("nextPageToken")
-        if not page_token:
-            return files
+def call_photo_apps_script(payload, timeout=45):
+    request_payload = dict(payload)
+    request_payload["token"] = PHOTO_API_TOKEN
+    request_payload["folder_id"] = configured_drive_folder_id()
+    response = requests.post(PHOTO_GAS_URL, json=request_payload, timeout=timeout)
+    try:
+        data = response.json()
+    except ValueError as error:
+        raise RuntimeError(f"Apps Script 回傳非 JSON 回應（HTTP {response.status_code}）；請確認 Web App 已部署並允許外部呼叫。") from error
+    if response.status_code >= 400 or data.get("status") != "ok":
+        raise RuntimeError(data.get("message", f"Apps Script 請求失敗（HTTP {response.status_code}）"))
+    return data
 
 
-def upload_equipment_photo(drive_service, folder_id, uploaded_file, filename):
+def list_equipment_photos():
+    data = call_photo_apps_script({"action": "list_photos"})
+    return data.get("files", [])
+
+
+def upload_equipment_photo(uploaded_file, filename):
     content_type = uploaded_file.type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
-    media = MediaIoBaseUpload(io.BytesIO(uploaded_file.getvalue()), mimetype=content_type, resumable=True)
-    return drive_service.files().create(
-        body={"name": filename, "parents": [folder_id]},
-        media_body=media,
-        fields="id,name,webViewLink,createdTime",
-        supportsAllDrives=True,
-    ).execute()
+    photo_bytes = uploaded_file.getvalue()
+    if len(photo_bytes) > 8 * 1024 * 1024:
+        raise ValueError("單張相片不可超過 8 MB；請先在手機縮細圖片後再上載。")
+    data = call_photo_apps_script({
+        "action": "upload_photo",
+        "name": filename,
+        "mime_type": content_type,
+        "content_base64": base64.b64encode(photo_bytes).decode("ascii"),
+    }, timeout=120)
+    return data["file"]
 
 
 def photo_owner_from_filename(filename, owner_numbers):
@@ -966,14 +959,13 @@ with tab5:
     if owner_col not in df.columns:
         st.error("目前工作表找不到 `Owner No.` 欄，不能按設備統計相片。")
     elif not get_drive_configured():
-        st.warning("Drive 尚未設定服務帳戶憑證。請依照專案中的 `GOOGLE_DRIVE_SETUP.md` 設定 Streamlit Secrets；未完成前不會啟用上載或顯示即時統計。")
+        st.warning("尚未設定相片用 Apps Script Web App。請依照專案中的 `GOOGLE_DRIVE_SETUP.md` 部署端點並設定 Streamlit Secrets。")
     else:
         try:
-            service_account_json = json.dumps(dict(st.secrets["gcp_service_account"]), sort_keys=True)
-            drive_service = get_drive_service(service_account_json)
             folder_id = configured_drive_folder_id()
+            st.markdown(f"相片目的地：[開啟指定 Drive 資料夾](https://drive.google.com/drive/folders/{folder_id})")
             drive_files = [
-                item for item in list_equipment_photos(drive_service, folder_id)
+                item for item in list_equipment_photos()
                 if str(item.get("mimeType", "")).startswith("image/")
             ]
 
@@ -1023,6 +1015,7 @@ with tab5:
 
             st.divider()
             st.markdown("**拍攝或選擇相片**")
+            st.caption("透過 Apps Script 以你的 Google 帳戶存入 Drive；每張上限 8 MB。")
             unique_equipment = equipment.drop_duplicates(subset=[owner_col], keep="first")
             owner_options = unique_equipment[owner_col].apply(normalize_key).tolist()
             photo_widget_version_key = f"photo_upload_version_{selected_ws}"
@@ -1106,7 +1099,7 @@ with tab5:
                     try:
                         uploaded = []
                         for photo, filename in zip(upload_items, photo_names):
-                            uploaded.append(upload_equipment_photo(drive_service, folder_id, photo, filename))
+                            uploaded.append(upload_equipment_photo(photo, filename))
                         st.success(f"已上載 {len(uploaded)} 張相片至指定 Drive 資料夾：" + "、".join(item["name"] for item in uploaded))
                         st.session_state[photo_widget_version_key] = photo_widget_version + 1
                         st.rerun()
