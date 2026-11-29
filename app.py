@@ -675,7 +675,12 @@ with tab4:
                     value = extracted["fields"].get(field_key)
                     if value is None:
                         continue
-                    sheet_column = resolve_form_column(headers, field_key)
+                    if field_key == "exam_date":
+                        sheet_column = exam_col
+                    elif field_key == "exp_date":
+                        sheet_column = exp_col
+                    else:
+                        sheet_column = resolve_form_column(headers, field_key)
                     if sheet_column:
                         current_value = str(chosen_row[sheet_column]).strip()
                         clean_value = re.sub(r"[^A-Z0-9]", "", str(value).upper())
@@ -684,40 +689,60 @@ with tab4:
                         result = "相同" if same else ("表格空白" if not current_value else "不同")
                     else:
                         current_value = "（未配對欄位）"
-                        result = "請核對欄位"
-                    comparison_rows.append({"資料項目": field_labels[field_key], "Form 4 / 5": value, "Google Sheets 欄位": sheet_column or "未配對", "目前資料": current_value, "比對結果": result})
-                if comparison_rows:
-                    st.subheader("PDF 與 Google Sheets 資料比對")
-                    st.dataframe(pd.DataFrame(comparison_rows), use_container_width=True, hide_index=True)
-                st.write("目前日期資料：")
-                current1, current2 = st.columns(2)
-                current1.caption(f"{exam_col}：{chosen_row[exam_col]}" if exam_col else "Exam Date：未選擇寫入欄位")
-                current2.caption(f"{exp_col}：{chosen_row[exp_col]}" if exp_col else "Expiry Date：未選擇寫入欄位")
-
-                date1, date2 = st.columns(2)
-                exam_value = date1.text_input("核對 Exam Date（DD/MM/YYYY）", value=extracted["exam_date"] or "", key="form_exam_date")
-                exp_value = date2.text_input("核對 Expiry Date（DD/MM/YYYY）", value=extracted["exp_date"] or "", key="form_exp_date")
-                confirmed = st.checkbox("我已核對 PDF 原件及以上設備編號、日期，確認更新 Google Sheets。", key="form_update_confirm")
-                can_update = confirmed and (exam_col or exp_col)
-                if st.button("✅ 確認更新日期", type="primary", disabled=not can_update, use_container_width=True, key="form_update_button"):
+                        result = "請先選擇欄位"
+                    comparison_rows.append({
+                        "資料項目": field_labels[field_key],
+                        "PDF / 新值": str(value),
+                        "Google Sheets 欄位": sheet_column or "未配對",
+                        "目前資料": current_value,
+                        "比對結果": result,
+                        "更新": bool(sheet_column and result != "相同"),
+                    })
+                st.subheader("PDF 與 Google Sheets 逐欄比對")
+                st.caption("可直接修正「PDF / 新值」，勾選「更新」的欄位會寫入；未勾選的資料保持不變。")
+                comparison_df = pd.DataFrame(comparison_rows)
+                edited_comparison = st.data_editor(
+                    comparison_df,
+                    use_container_width=True,
+                    hide_index=True,
+                    disabled=["資料項目", "Google Sheets 欄位", "目前資料", "比對結果"],
+                    column_config={
+                        "PDF / 新值": st.column_config.TextColumn("核對 / 修正後的值"),
+                        "更新": st.column_config.CheckboxColumn("更新此欄", default=False),
+                    },
+                    key=f"form_compare_editor_{selected_ws}",
+                )
+                confirmed = st.checkbox("我已核對原件、設備及勾選的更新內容，確認寫入 Google Sheets。", key=f"form_update_confirm_{selected_ws}")
+                has_selected_updates = bool(edited_comparison["更新"].fillna(False).any())
+                if st.button("✅ 確認更新所選欄位", type="primary", disabled=not (confirmed and has_selected_updates), use_container_width=True, key=f"form_update_button_{selected_ws}"):
+                    selected_rows = edited_comparison[edited_comparison["更新"].fillna(False)]
                     date_pattern = re.compile(r"^\d{1,2}/\d{1,2}/\d{4}$")
-                    invalid = [name for name, value, column in [("Exam Date", exam_value, exam_col), ("Expiry Date", exp_value, exp_col)] if column and value.strip() and not date_pattern.fullmatch(value.strip())]
-                    if invalid:
-                        st.error("日期格式不正確：" + "、".join(invalid) + "。請使用 DD/MM/YYYY。")
-                    elif not ((exam_col and exam_value.strip()) or (exp_col and exp_value.strip())):
-                        st.error("沒有已選定欄位且可寫入的日期。")
-                    else:
-                        row_number = int(chosen_row["_sheet_row"])
-                        updates = []
-                        for col_name, value in [(exam_col, exam_value.strip()), (exp_col, exp_value.strip())]:
-                            if col_name and value and value != str(chosen_row[col_name]).strip():
-                                updates.append((row_number, headers.index(col_name) + 1, value))
+                    invalid_dates = []
+                    updates = []
+                    row_number = int(chosen_row["_sheet_row"])
+                    for _, update_row in selected_rows.iterrows():
+                        column = update_row["Google Sheets 欄位"]
+                        value = str(update_row["PDF / 新值"]).strip()
+                        label = str(update_row["資料項目"])
+                        if column not in headers:
+                            continue
+                        if not value:
+                            st.error(f"{label} 的新值不可留空；如不更新請取消該列勾選。")
+                            invalid_dates.append(label)
+                            continue
+                        if label in ("Exam Date", "Expiry Date") and not date_pattern.fullmatch(value):
+                            st.error(f"{label} 格式不正確，請使用 DD/MM/YYYY。")
+                            invalid_dates.append(label)
+                            continue
+                        if value != str(chosen_row[column]).strip():
+                            updates.append((row_number, headers.index(column) + 1, value))
+                    if not invalid_dates:
                         if not updates:
-                            st.info("日期與目前資料相同，無需更新。")
+                            st.info("所選資料與目前值相同，無需更新。")
                         else:
                             try:
                                 count = update_cells_batch(selected_ws, updates)
-                                st.success(f"已更新第 {row_number} 行的檢驗日期資料（{count} 個儲存格）。")
+                                st.success(f"已更新第 {row_number} 行的 {count} 個欄位。")
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"更新失敗：{e}")
