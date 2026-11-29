@@ -1,42 +1,32 @@
 import streamlit as st
 import pandas as pd
-import gspread
-from gspread.utils import rowcol_to_a1
-from google.oauth2.service_account import Credentials
+import requests
 
 st.set_page_config(page_title="鈞泰升降台管理系統", page_icon="🏗️", layout="wide")
 
-SCOPES = [
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive",
-]
-
-
-@st.cache_resource
-def get_gspread_client():
-    creds_dict = dict(st.secrets["gcp_service_account"])
-    creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
-    return gspread.authorize(creds)
-
-
-def get_spreadsheet():
-    client = get_gspread_client()
-    return client.open_by_url(st.secrets["sheet_url"])
+GAS_URL = st.secrets["gas_url"]
+API_TOKEN = st.secrets["api_token"]
 
 
 @st.cache_data(ttl=60)
 def get_worksheet_names():
-    sh = get_spreadsheet()
-    return [ws.title for ws in sh.worksheets()]
+    resp = requests.get(GAS_URL, params={"token": API_TOKEN}, timeout=20)
+    data = resp.json()
+    if data.get("status") != "ok":
+        raise RuntimeError(data.get("message", "讀取工作表清單失敗"))
+    return data["sheets"]
 
 
 @st.cache_data(ttl=60)
 def load_sheet_data(ws_name):
-    """自動尋找 'Permit No.' 所在行作為表頭，並記錄每筆資料的實際 Google Sheets 行號。"""
-    sh = get_spreadsheet()
-    ws = sh.worksheet(ws_name)
-    all_values = ws.get_all_values()
+    resp = requests.get(
+        GAS_URL, params={"token": API_TOKEN, "sheet": ws_name}, timeout=20
+    )
+    data = resp.json()
+    if data.get("status") != "ok":
+        raise RuntimeError(data.get("message", "讀取資料失敗"))
 
+    all_values = data["values"]
     header_row_idx = None
     for idx, row in enumerate(all_values):
         if any(cell.strip() == "Permit No." for cell in row):
@@ -44,50 +34,55 @@ def load_sheet_data(ws_name):
             break
 
     if header_row_idx is None:
-        return None, None, None
+        return None, None
 
     raw_headers = [h.strip() for h in all_values[header_row_idx]]
-    # 處理空白欄名，確保 DataFrame 欄位唯一
     headers = [h if h else f"Col_{i+1}" for i, h in enumerate(raw_headers)]
 
     records = []
     sheet_row_numbers = []
     for r_idx in range(header_row_idx + 1, len(all_values)):
         row = all_values[r_idx]
-        # 補齊長度
         row = row + [""] * (len(headers) - len(row))
         row = row[: len(headers)]
-        # 跳過完全空白行
         if not any(cell.strip() for cell in row):
             continue
         records.append(row)
-        sheet_row_numbers.append(r_idx + 1)  # Google Sheets 行號從 1 開始
+        sheet_row_numbers.append(r_idx + 1)
 
     df = pd.DataFrame(records, columns=headers)
     df.insert(0, "_sheet_row", sheet_row_numbers)
-    return df, headers, header_row_idx + 1
+    return df, headers
 
 
 def update_cells_batch(ws_name, updates):
-    """updates: list of (row_num, col_num, new_value)"""
-    if not updates:
-        return 0
-    sh = get_spreadsheet()
-    ws = sh.worksheet(ws_name)
-    batch_payload = [
-        {"range": rowcol_to_a1(r, c), "values": [[val]]}
-        for r, c, val in updates
-    ]
-    ws.batch_update(batch_payload, value_input_option="USER_ENTERED")
+    payload = {
+        "token": API_TOKEN,
+        "sheet": ws_name,
+        "action": "update",
+        "updates": [
+            {"row": r, "col": c, "value": val} for r, c, val in updates
+        ],
+    }
+    resp = requests.post(GAS_URL, json=payload, timeout=20)
+    data = resp.json()
+    if data.get("status") != "ok":
+        raise RuntimeError(data.get("message", "更新失敗"))
     st.cache_data.clear()
-    return len(updates)
+    return data.get("updated", len(updates))
 
 
 def append_new_row(ws_name, headers, new_row_dict):
-    sh = get_spreadsheet()
-    ws = sh.worksheet(ws_name)
-    row_values = [new_row_dict.get(h, "") for h in headers]
-    ws.append_row(row_values, value_input_option="USER_ENTERED")
+    payload = {
+        "token": API_TOKEN,
+        "sheet": ws_name,
+        "action": "append",
+        "row_values": [new_row_dict.get(h, "") for h in headers],
+    }
+    resp = requests.post(GAS_URL, json=payload, timeout=20)
+    data = resp.json()
+    if data.get("status") != "ok":
+        raise RuntimeError(data.get("message", "新增失敗"))
     st.cache_data.clear()
 
 
@@ -97,42 +92,35 @@ st.title("🏗️ 鈞泰升降台總表管理")
 try:
     ws_names = get_worksheet_names()
 except Exception as e:
-    st.error(f"無法連接 Google 試算表，請檢查 Secrets 設定及共用權限：{e}")
+    st.error(f"無法連接 Google Apps Script，請檢查 Secrets 設定：{e}")
     st.stop()
 
-# 選擇工作表
 selected_ws = st.sidebar.selectbox("選擇工作表", ws_names, index=0)
 if st.sidebar.button("🔄 重新整理資料", use_container_width=True):
     st.cache_data.clear()
     st.rerun()
 
-df, headers, header_row_num = load_sheet_data(selected_ws)
-
+df, headers = load_sheet_data(selected_ws)
 if df is None:
     st.warning(f"工作表「{selected_ws}」找不到 `Permit No.` 表頭，請選擇其他工作表。")
     st.stop()
 
-# 過濾掉沒有 Owner No. 及 S/N 的預留空行（用於統計）
 active_df = df[
     (df.get("Owner No.", "").astype(str).str.strip() != "")
     | (df.get("S/N", "").astype(str).str.strip() != "")
 ]
 
-# 頂部統計數字
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("總記錄數", len(active_df))
 in_site_col = "In Site Y(位置) / X"
 exp_status_col = "Exp. In a month"
 
+col1, col2, col3, col4 = st.columns(4)
+col1.metric("總記錄數", len(active_df))
 if in_site_col in active_df.columns:
-    in_site_count = (active_df[in_site_col].str.upper().str.strip() == "Y").sum()
-    col2.metric("在場 (Y)", int(in_site_count))
+    col2.metric("在場 (Y)", int((active_df[in_site_col].str.upper().str.strip() == "Y").sum()))
 if exp_status_col in active_df.columns:
-    expiring_count = active_df[exp_status_col].str.contains("即將到期|已到期|過期", na=False).sum()
-    col3.metric("⚠️ 即將/已到期", int(expiring_count))
+    col3.metric("⚠️ 即將/已到期", int(active_df[exp_status_col].str.contains("即將到期|已到期|過期", na=False).sum()))
 if "Remark" in active_df.columns:
-    floors_count = active_df["Remark"].replace("", pd.NA).dropna().nunique()
-    col4.metric("分佈樓層數", int(floors_count))
+    col4.metric("分佈樓層數", int(active_df["Remark"].replace("", pd.NA).dropna().nunique()))
 
 st.divider()
 
@@ -140,7 +128,6 @@ tab1, tab2, tab3 = st.tabs(["📱 快速單筆修改（手機適用）", "📊 �
 
 # ==================== Tab 1: 快速單筆修改 ====================
 with tab1:
-    # 支援 QR Code 網址參數 ?owner_no=BSL2652 或 ?permit=1
     q_owner = st.query_params.get("owner_no", "").strip()
     q_permit = st.query_params.get("permit", "").strip()
 
@@ -172,8 +159,6 @@ with tab1:
 
         with st.form("single_edit_form"):
             st.subheader(f"編輯 Permit #{target_row.get('Permit No.', '')}（{target_row.get('Owner No.', '')}）")
-
-            # 常用欄位優先放頂部（方便手機單手改樓層與在場狀態）
             c1, c2 = st.columns(2)
             new_values = {}
 
@@ -186,8 +171,7 @@ with tab1:
                 "Form no.",
                 "RPE No.",
             ]
-            # 過濾掉公式欄 Exp. In a month，避免誤蓋公式
-            skip_fields = {"Exp. In a month"}
+            skip_fields = {exp_status_col}
 
             editable_priority = [f for f in priority_fields if f in headers]
             other_fields = [f for f in headers if f not in editable_priority and f not in skip_fields]
@@ -203,14 +187,11 @@ with tab1:
                     target_col = oc1 if i % 2 == 0 else oc2
                     new_values[col_name] = target_col.text_input(col_name, value=str(target_row[col_name]))
 
-            submitted = st.form_submit_button("💾 儲存修改至 Google Sheets", type="primary", use_container_width=True)
-            if submitted:
+            if st.form_submit_button("💾 儲存修改至 Google Sheets", type="primary", use_container_width=True):
                 updates = []
                 for col_name, new_val in new_values.items():
-                    old_val = str(target_row[col_name])
-                    if new_val != old_val:
-                        col_num = headers.index(col_name) + 1
-                        updates.append((sheet_row, col_num, new_val))
+                    if new_val != str(target_row[col_name]):
+                        updates.append((sheet_row, headers.index(col_name) + 1, new_val))
 
                 if updates:
                     count = update_cells_batch(selected_ws, updates)
@@ -239,11 +220,7 @@ with tab2:
     if site_filter != "全部" and in_site_col in view_df.columns:
         view_df = view_df[view_df[in_site_col] == site_filter]
 
-    st.caption("直接在表格內雙擊儲存格即可修改（`Exp. In a month` 設為唯讀以保護公式），完成後按下方按鈕儲存。")
-
-    disabled_cols = ["_sheet_row"]
-    if exp_status_col in headers:
-        disabled_cols.append(exp_status_col)
+    disabled_cols = ["_sheet_row"] + ([exp_status_col] if exp_status_col in headers else [])
 
     edited_df = st.data_editor(
         view_df,
@@ -256,7 +233,6 @@ with tab2:
 
     if st.button("💾 儲存所有表格修改", type="primary"):
         updates = []
-        # 逐格比對，只寫入有修改的儲存格
         for idx in view_df.index:
             sheet_row = int(view_df.loc[idx, "_sheet_row"])
             for col_name in headers:
@@ -265,12 +241,11 @@ with tab2:
                 old_val = str(view_df.loc[idx, col_name])
                 new_val = str(edited_df.loc[idx, col_name])
                 if new_val != old_val:
-                    col_num = headers.index(col_name) + 1
-                    updates.append((sheet_row, col_num, new_val))
+                    updates.append((sheet_row, headers.index(col_name) + 1, new_val))
 
         if updates:
             count = update_cells_batch(selected_ws, updates)
-            st.success(f"✅ 已批次更新 {count} 個儲存格至 Google Sheets！")
+            st.success(f"✅ 已批次更新 {count} 個儲存格！")
             st.rerun()
         else:
             st.info("未偵測到任何修改。")
