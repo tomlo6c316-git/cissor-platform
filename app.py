@@ -112,7 +112,7 @@ def update_cells_batch(ws_name, updates):
 
 
 def extract_form_fields(pdf_file):
-    """從可搜尋文字的 Form 4 / Form 5 PDF 擷取設備 ID、檢驗日及翻驗日。"""
+    """從可搜尋文字的 Form 4 / Form 5 PDF 擷取設備資料及檢驗日期。"""
     reader = PdfReader(pdf_file)
     page_texts = [page.extract_text() or "" for page in reader.pages]
     text = "\n".join(page_texts)
@@ -141,13 +141,69 @@ def extract_form_fields(pdf_file):
         r"(?:翻驗日期|Next Assessment Date)\s*[:：]?\s*(\d{1,2}/\d{1,2}/\d{4})",
         text, re.IGNORECASE,
     )
+    def capture(pattern, group=1):
+        match = re.search(pattern, text, re.IGNORECASE)
+        return match.group(group).strip() if match else None
+
+    serial = capture(r"S\s*/\s*N\.?\s*:\s*([A-Z0-9-]+)")
+    maker = capture(r"Maker\s*:\s*([^\r\n]+)")
+    model = capture(r"Model\s*:\s*([A-Z0-9][A-Z0-9./_-]*)")
+    year = capture(r"Year\s*:\s*((?:19|20)\d{2})")
+    height = capture(r"Max\.?\s*Working\s*Height\s*(?:is|:)\s*([\d.]+\s*m)")
+    safe_load = capture(r"Safe\s*working\s*load\s*:\s*([\d.]+\s*kg)")
+    if not safe_load:
+        safe_load = capture(r"([\d.]+\s*kg)\s*\(Main Platform\)")
+    extended_load = capture(r"Platform\s*Extended\s*:\s*([\d.]+\s*kg)")
+    if not extended_load:
+        extended_load = capture(r"([\d.]+\s*kg)\s*\(extension platform\)")
+    certificate_raw = capture(r"Certification\s*No\.?\s*:\s*([A-Z0-9-]+(?:\s+\d+)?)")
+    certificate = re.sub(r"\s+", "", certificate_raw) if certificate_raw else None
+
+    field_values = {
+        "equipment_id": id_match.group(1).strip().upper(),
+        "serial_no": serial,
+        "maker": maker,
+        "model": model,
+        "year": year,
+        "working_height": height,
+        "safe_working_load": safe_load,
+        "platform_extended": extended_load,
+        "exam_date": exam_match.group(1) if exam_match else None,
+        "exp_date": expiry_match.group(1) if expiry_match else None,
+        "certificate_no": certificate,
+    }
     return {
         "form_types": list(dict.fromkeys(form_types)),
         "equipment_id": id_match.group(1).strip().upper(),
         "exam_date": exam_match.group(1) if exam_match else None,
         "exp_date": expiry_match.group(1) if expiry_match else None,
+        "fields": field_values,
         "page_count": len(reader.pages),
     }
+
+
+def resolve_form_column(headers, field_key):
+    """以欄名別稱自動配對 PDF 欄位與 Google Sheets 欄位。"""
+    aliases = {
+        "equipment_id": {"permitno", "ownerid", "ownersid", "equipmentid"},
+        "serial_no": {"sn", "serialno", "serialnumber"},
+        "maker": {"maker", "manufacturer", "brand"},
+        "model": {"model", "modelno", "modelnumber"},
+        "year": {"year", "yearofmanufacture", "manufactureyear"},
+        "working_height": {"maxworkingheight", "workingheight", "maxheight"},
+        "safe_working_load": {"safeworkingload", "swl", "safeoperatingload"},
+        "platform_extended": {"platformextended", "extendedplatform", "extensionplatformload"},
+        "exam_date": {"examdate", "examinationdate", "dateofexamination", "testdate"},
+        "exp_date": {"expdate", "expirydate", "expiredate", "expirationdate", "nextassessmentdate"},
+        "certificate_no": {"certificateno", "certificatenumber", "certno"},
+    }
+    normalized_headers = {re.sub(r"[^a-z0-9]", "", str(header).lower()): header for header in headers}
+    for alias in aliases.get(field_key, set()):
+        if alias in normalized_headers:
+            return normalized_headers[alias]
+    if field_key == "equipment_id" and "ownerno" in normalized_headers:
+        return normalized_headers["ownerno"]
+    return None
 
 
 def resolve_date_column(headers, field_type):
@@ -551,8 +607,62 @@ with tab4:
                 df[permit_col].apply(normalize_key).eq(normalized_id)
                 | df[owner_col].apply(normalize_key).eq(normalized_id)
             ].copy()
+            field_labels = {
+                "equipment_id": "Owner's ID / 設備 ID",
+                "serial_no": "S/N 序號",
+                "maker": "廠牌 / Maker",
+                "model": "型號 / Model",
+                "year": "製造年份",
+                "working_height": "最大工作高度",
+                "safe_working_load": "安全工作負荷",
+                "platform_extended": "延伸平台負荷",
+                "exam_date": "Exam Date",
+                "exp_date": "Expiry Date",
+                "certificate_no": "Certificate No.",
+            }
             if matches.empty:
-                st.warning(f"工作表「{selected_ws}」找不到 Permit No. 或 Owner No. 等於 {extracted['equipment_id']} 的記錄。請確認 ID 或切換工作表。")
+                st.warning(f"在「{selected_ws}」找不到設備 ID {extracted['equipment_id']}，以下可作為新設備資料預覽。")
+                st.caption("請逐項選擇要寫入的 Google Sheets 欄位；未從 PDF 辨認的欄位或未選擇的項目不會填入。")
+                field_values = extracted["fields"]
+                importable_keys = [key for key in field_labels if field_values.get(key)]
+                skip_option = "— 不匯入 —"
+                column_options = [skip_option] + headers
+                chosen_mappings = {}
+                with st.container(border=True):
+                    for key in importable_keys:
+                        default_col = resolve_form_column(headers, key)
+                        if key == "equipment_id" and not default_col:
+                            default_col = permit_col if permit_col in headers else None
+                        default_index = column_options.index(default_col) if default_col in column_options else 0
+                        selected_col = st.selectbox(
+                            f"{field_labels[key]}：{field_values[key]}",
+                            column_options,
+                            index=default_index,
+                            key=f"new_vehicle_map_{selected_ws}_{key}",
+                        )
+                        chosen_mappings[key] = None if selected_col == skip_option else selected_col
+
+                mapping_targets = [column for column in chosen_mappings.values() if column]
+                duplicate_targets = sorted({column for column in mapping_targets if mapping_targets.count(column) > 1})
+                if duplicate_targets:
+                    st.error("多個 PDF 欄位選了同一個表格欄位，請調整：" + "、".join(duplicate_targets))
+                id_target = chosen_mappings.get("equipment_id")
+                if not id_target:
+                    st.warning("請將設備 ID 指定到 Permit No. 或合適的識別欄，否則無法安全新增記錄。")
+                add_confirmed = st.checkbox("我已核對 PDF 原件及上方欄位配對，確認新增至 Google Sheets。", key=f"new_vehicle_confirm_{selected_ws}")
+                if st.button("➕ 確認新增設備至 Google Sheets", type="primary", disabled=not (add_confirmed and id_target and not duplicate_targets), use_container_width=True, key=f"append_new_vehicle_{selected_ws}"):
+                    new_record = {header: "" for header in headers}
+                    for key, column in chosen_mappings.items():
+                        if column and field_values.get(key) is not None:
+                            new_record[column] = str(field_values[key])
+                    if "QTY" in new_record and not new_record["QTY"]:
+                        new_record["QTY"] = "1"
+                    try:
+                        append_new_row(selected_ws, headers, new_record)
+                        st.success(f"已新增設備 {extracted['equipment_id']} 至工作表「{selected_ws}」。未能從 PDF 取得的欄位保持空白。")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"新增設備失敗：{e}")
             else:
                 match_options = matches.apply(
                     lambda r: f"Permit #{str(r.get(permit_col, '')).strip() or '—'} · Owner {str(r.get(owner_col, '')).strip() or '—'} · S/N {str(r.get('S/N', '')).strip() or '—'} · 第 {int(r['_sheet_row'])} 行",
@@ -560,7 +670,26 @@ with tab4:
                 ).tolist()
                 chosen_idx = st.selectbox("確認要更新的升降台", range(len(match_options)), format_func=lambda i: match_options[i], key="form_pdf_target")
                 chosen_row = matches.iloc[chosen_idx]
-                st.write("目前表格值：")
+                comparison_rows = []
+                for field_key in field_labels:
+                    value = extracted["fields"].get(field_key)
+                    if value is None:
+                        continue
+                    sheet_column = resolve_form_column(headers, field_key)
+                    if sheet_column:
+                        current_value = str(chosen_row[sheet_column]).strip()
+                        clean_value = re.sub(r"[^A-Z0-9]", "", str(value).upper())
+                        clean_current = re.sub(r"[^A-Z0-9]", "", str(current_value).upper())
+                        same = clean_value == clean_current
+                        result = "相同" if same else ("表格空白" if not current_value else "不同")
+                    else:
+                        current_value = "（未配對欄位）"
+                        result = "請核對欄位"
+                    comparison_rows.append({"資料項目": field_labels[field_key], "Form 4 / 5": value, "Google Sheets 欄位": sheet_column or "未配對", "目前資料": current_value, "比對結果": result})
+                if comparison_rows:
+                    st.subheader("PDF 與 Google Sheets 資料比對")
+                    st.dataframe(pd.DataFrame(comparison_rows), use_container_width=True, hide_index=True)
+                st.write("目前日期資料：")
                 current1, current2 = st.columns(2)
                 current1.caption(f"{exam_col}：{chosen_row[exam_col]}" if exam_col else "Exam Date：未選擇寫入欄位")
                 current2.caption(f"{exp_col}：{chosen_row[exp_col]}" if exp_col else "Expiry Date：未選擇寫入欄位")
