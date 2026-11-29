@@ -150,6 +150,18 @@ def extract_form_fields(pdf_file):
     }
 
 
+def resolve_date_column(headers, field_type):
+    """以欄名別稱自動尋找 Exam / Expiry 日期欄。"""
+    exam_aliases = {"examdate", "examinationdate", "dateofexamination", "testdate"}
+    expiry_aliases = {"expdate", "expirydate", "expiredate", "expirationdate", "nextassessmentdate"}
+    target_aliases = exam_aliases if field_type == "exam" else expiry_aliases
+    for header in headers:
+        normalized = re.sub(r"[^a-z0-9]", "", str(header).lower())
+        if normalized in target_aliases:
+            return header
+    return None
+
+
 def append_new_row(ws_name, headers, new_row_dict):
     payload = {
         "token": API_TOKEN,
@@ -168,7 +180,9 @@ def append_new_row(ws_name, headers, new_row_dict):
 st.markdown("""
 <style>
   .block-container {padding-top: 1.4rem; padding-bottom: 2.5rem; max-width: 1500px;}
-  [data-testid="stMetric"] {background: #f5f8fc; border: 1px solid #e6edf5; padding: 14px 16px; border-radius: 12px;}
+  .metric-card {background: linear-gradient(135deg, #152738, #20394d); border: 1px solid #35536d; border-radius: 12px; padding: 12px 14px; min-height: 74px; box-sizing: border-box;}
+  .metric-label {color: #bbcede; font-size: .82rem; line-height: 1.25;}
+  .metric-value {color: #f5f9fc; font-size: 1.35rem; font-weight: 700; line-height: 1.25; margin-top: 6px; overflow-wrap: anywhere;}
   div[data-testid="stTabs"] button {font-weight: 650;}
   div[data-testid="stForm"] {border: 1px solid #e3eaf2; border-radius: 12px; padding: 1rem;}
   @media (max-width: 700px) { .block-container {padding-left: 1rem; padding-right: 1rem;} }
@@ -217,15 +231,19 @@ for _, r in df.iterrows():
         if o_key:
             existing_owners[o_key] = s_row
 
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("總記錄數", len(active_df))
+summary_metrics = [("總記錄數", len(active_df))]
 if in_site_col in active_df.columns:
-    col2.metric("在場 (Y)", int((active_df[in_site_col].str.upper().str.strip() == "Y").sum()))
+    summary_metrics.append(("在場 (Y)", int((active_df[in_site_col].str.upper().str.strip() == "Y").sum())))
 if exp_status_col in active_df.columns:
-    col3.metric("⚠️ 即將/已到期", int(active_df[exp_status_col].str.contains("即將到期|已到期|過期", na=False).sum()))
+    summary_metrics.append(("⚠️ 即將 / 已到期", int(active_df[exp_status_col].str.contains("即將到期|已到期|過期", na=False).sum())))
 if "Remark" in active_df.columns:
     normalized_floors = active_df["Remark"].apply(normalize_floor)
-    col4.metric("分佈樓層數", int(normalized_floors[normalized_floors != "未填寫"].nunique()))
+    summary_metrics.append(("分佈樓層數", int(normalized_floors[normalized_floors != "未填寫"].nunique())))
+for metric_col, (metric_label, metric_value) in zip(st.columns(len(summary_metrics)), summary_metrics):
+    metric_col.markdown(
+        f'<div class="metric-card"><div class="metric-label">{metric_label}</div><div class="metric-value">{metric_value}</div></div>',
+        unsafe_allow_html=True,
+    )
 
 st.divider()
 
@@ -503,59 +521,77 @@ with tab4:
             st.success("已完成 PDF 文字辨識。辨識結果請先核對原件。")
             st.write("表格類型：" + ("、".join(extracted["form_types"]) if extracted["form_types"] else "未能判斷"))
             st.write(f"頁數：{extracted['page_count']}")
-            p1, p2, p3 = st.columns(3)
-            p1.metric("Owner's ID", extracted["equipment_id"])
-            p2.metric("Exam Date", extracted["exam_date"] or "未辨認")
-            p3.metric("Expiry Date", extracted["exp_date"] or "未辨認")
+            for result_col, (label, value) in zip(
+                st.columns(3),
+                [("Owner's ID", extracted["equipment_id"]), ("Exam Date", extracted["exam_date"] or "未辨認"), ("Expiry Date", extracted["exp_date"] or "未辨認")],
+            ):
+                result_col.markdown(
+                    f'<div class="metric-card"><div class="metric-label">{label}</div><div class="metric-value">{value}</div></div>',
+                    unsafe_allow_html=True,
+                )
 
-            if "Exam. Date" not in headers or "Exp. Date" not in headers:
-                st.error("此工作表需要同時包含 `Exam. Date` 及 `Exp. Date` 欄位，才可使用此功能。")
+            exam_col = resolve_date_column(headers, "exam")
+            exp_col = resolve_date_column(headers, "expiry")
+            if not exam_col or not exp_col:
+                st.warning("未能自動配對所有日期欄位。請從下方選擇要寫入的 Google Sheets 欄位；未選擇的日期不會寫入。")
+                candidates = ["— 不更新此日期 —"] + headers
+                if not exam_col:
+                    picked_exam = st.selectbox("Exam Date 要寫入哪一欄？", candidates, key=f"manual_exam_col_{selected_ws}")
+                    exam_col = None if picked_exam == candidates[0] else picked_exam
+                if not exp_col:
+                    picked_exp = st.selectbox("Expiry Date 要寫入哪一欄？", candidates, key=f"manual_exp_col_{selected_ws}")
+                    exp_col = None if picked_exp == candidates[0] else picked_exp
+            if exam_col and exp_col and exam_col == exp_col:
+                st.error("Exam Date 和 Expiry Date 不能選擇同一欄，請重新選擇。")
+                exam_col = None
+                exp_col = None
+
+            normalized_id = normalize_key(extracted["equipment_id"])
+            matches = df[
+                df[permit_col].apply(normalize_key).eq(normalized_id)
+                | df[owner_col].apply(normalize_key).eq(normalized_id)
+            ].copy()
+            if matches.empty:
+                st.warning(f"工作表「{selected_ws}」找不到 Permit No. 或 Owner No. 等於 {extracted['equipment_id']} 的記錄。請確認 ID 或切換工作表。")
             else:
-                normalized_id = normalize_key(extracted["equipment_id"])
-                matches = df[
-                    df[permit_col].apply(normalize_key).eq(normalized_id)
-                    | df[owner_col].apply(normalize_key).eq(normalized_id)
-                ].copy()
-                if matches.empty:
-                    st.warning(f"工作表「{selected_ws}」找不到 Permit No. 或 Owner No. 等於 {extracted['equipment_id']} 的記錄。請確認 ID 或切換工作表。")
-                else:
-                    match_options = matches.apply(
-                        lambda r: f"Permit #{str(r.get(permit_col, '')).strip() or '—'} · Owner {str(r.get(owner_col, '')).strip() or '—'} · S/N {str(r.get('S/N', '')).strip() or '—'} · 第 {int(r['_sheet_row'])} 行",
-                        axis=1,
-                    ).tolist()
-                    chosen_idx = st.selectbox("確認要更新的升降台", range(len(match_options)), format_func=lambda i: match_options[i], key="form_pdf_target")
-                    chosen_row = matches.iloc[chosen_idx]
-                    st.write("目前表格值：")
-                    current1, current2 = st.columns(2)
-                    current1.caption(f"Exam. Date：{chosen_row['Exam. Date']}")
-                    current2.caption(f"Exp. Date：{chosen_row['Exp. Date']}")
+                match_options = matches.apply(
+                    lambda r: f"Permit #{str(r.get(permit_col, '')).strip() or '—'} · Owner {str(r.get(owner_col, '')).strip() or '—'} · S/N {str(r.get('S/N', '')).strip() or '—'} · 第 {int(r['_sheet_row'])} 行",
+                    axis=1,
+                ).tolist()
+                chosen_idx = st.selectbox("確認要更新的升降台", range(len(match_options)), format_func=lambda i: match_options[i], key="form_pdf_target")
+                chosen_row = matches.iloc[chosen_idx]
+                st.write("目前表格值：")
+                current1, current2 = st.columns(2)
+                current1.caption(f"{exam_col}：{chosen_row[exam_col]}" if exam_col else "Exam Date：未選擇寫入欄位")
+                current2.caption(f"{exp_col}：{chosen_row[exp_col]}" if exp_col else "Expiry Date：未選擇寫入欄位")
 
-                    date1, date2 = st.columns(2)
-                    exam_value = date1.text_input("確認 Exam. Date（DD/MM/YYYY）", value=extracted["exam_date"] or "", key="form_exam_date")
-                    exp_value = date2.text_input("確認 Exp. Date（DD/MM/YYYY）", value=extracted["exp_date"] or "", key="form_exp_date")
-                    confirmed = st.checkbox("我已核對 PDF 原件及以上設備編號、日期，確認更新 Google Sheets。", key="form_update_confirm")
-                    if st.button("✅ 確認更新日期", type="primary", disabled=not confirmed, key="form_update_button"):
-                        date_pattern = re.compile(r"^\d{1,2}/\d{1,2}/\d{4}$")
-                        invalid = [name for name, value in [("Exam. Date", exam_value), ("Exp. Date", exp_value)] if value.strip() and not date_pattern.fullmatch(value.strip())]
-                        if invalid:
-                            st.error("日期格式不正確：" + "、".join(invalid) + "。請使用 DD/MM/YYYY。")
-                        elif not exam_value.strip() and not exp_value.strip():
-                            st.error("沒有可更新的日期。")
+                date1, date2 = st.columns(2)
+                exam_value = date1.text_input("核對 Exam Date（DD/MM/YYYY）", value=extracted["exam_date"] or "", key="form_exam_date")
+                exp_value = date2.text_input("核對 Expiry Date（DD/MM/YYYY）", value=extracted["exp_date"] or "", key="form_exp_date")
+                confirmed = st.checkbox("我已核對 PDF 原件及以上設備編號、日期，確認更新 Google Sheets。", key="form_update_confirm")
+                can_update = confirmed and (exam_col or exp_col)
+                if st.button("✅ 確認更新日期", type="primary", disabled=not can_update, use_container_width=True, key="form_update_button"):
+                    date_pattern = re.compile(r"^\d{1,2}/\d{1,2}/\d{4}$")
+                    invalid = [name for name, value, column in [("Exam Date", exam_value, exam_col), ("Expiry Date", exp_value, exp_col)] if column and value.strip() and not date_pattern.fullmatch(value.strip())]
+                    if invalid:
+                        st.error("日期格式不正確：" + "、".join(invalid) + "。請使用 DD/MM/YYYY。")
+                    elif not ((exam_col and exam_value.strip()) or (exp_col and exp_value.strip())):
+                        st.error("沒有已選定欄位且可寫入的日期。")
+                    else:
+                        row_number = int(chosen_row["_sheet_row"])
+                        updates = []
+                        for col_name, value in [(exam_col, exam_value.strip()), (exp_col, exp_value.strip())]:
+                            if col_name and value and value != str(chosen_row[col_name]).strip():
+                                updates.append((row_number, headers.index(col_name) + 1, value))
+                        if not updates:
+                            st.info("日期與目前資料相同，無需更新。")
                         else:
-                            row_number = int(chosen_row["_sheet_row"])
-                            updates = []
-                            for col_name, value in [("Exam. Date", exam_value.strip()), ("Exp. Date", exp_value.strip())]:
-                                if value and value != str(chosen_row[col_name]).strip():
-                                    updates.append((row_number, headers.index(col_name) + 1, value))
-                            if not updates:
-                                st.info("日期與目前資料相同，無需更新。")
-                            else:
-                                try:
-                                    count = update_cells_batch(selected_ws, updates)
-                                    st.success(f"已更新第 {row_number} 行的檢驗日期資料（{count} 個儲存格）。")
-                                    st.rerun()
-                                except Exception as e:
-                                    st.error(f"更新失敗：{e}")
+                            try:
+                                count = update_cells_batch(selected_ws, updates)
+                                st.success(f"已更新第 {row_number} 行的檢驗日期資料（{count} 個儲存格）。")
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"更新失敗：{e}")
         except Exception as e:
             st.error(f"無法辨認 PDF：{e}")
 
