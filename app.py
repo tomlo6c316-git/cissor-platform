@@ -293,4 +293,164 @@ with tab1:
             skip_fields = {exp_status_col}
 
             editable_priority = [f for f in priority_fields if f in headers]
-            other_fields = [f for f
+            other_fields = [f for f in headers if f not in editable_priority and f not in skip_fields]
+
+            for i, col_name in enumerate(editable_priority):
+                target_col = c1 if i % 2 == 0 else c2
+                label = "樓層 / 位置 (Remark)" if col_name == "Remark" else col_name
+                new_values[col_name] = target_col.text_input(label, value=str(target_row[col_name]))
+
+            with st.expander("展開其他基本資料（Permit No.、Owner No.、型號、S/N 等）"):
+                oc1, oc2 = st.columns(2)
+                for i, col_name in enumerate(other_fields):
+                    target_col = oc1 if i % 2 == 0 else oc2
+                    new_values[col_name] = target_col.text_input(col_name, value=str(target_row[col_name]))
+
+            if st.form_submit_button("💾 儲存修改至 Google Sheets", type="primary", use_container_width=True):
+                errors = []
+                new_permit_key = normalize_key(new_values.get(permit_col, ""))
+                new_owner_key = normalize_key(new_values.get(owner_col, ""))
+
+                if new_permit_key and new_permit_key in existing_permits and existing_permits[new_permit_key] != sheet_row:
+                    errors.append(f"Permit No. `{new_values[permit_col]}` 已存在於第 {existing_permits[new_permit_key]} 行")
+                if new_owner_key and new_owner_key in existing_owners and existing_owners[new_owner_key] != sheet_row:
+                    errors.append(f"Owner No. `{new_values[owner_col]}` 已存在於第 {existing_owners[new_owner_key]} 行")
+
+                if errors:
+                    st.error("❌ 不能重複：" + "；".join(errors))
+                else:
+                    updates = []
+                    for col_name, new_val in new_values.items():
+                        if new_val != str(target_row[col_name]):
+                            updates.append((sheet_row, headers.index(col_name) + 1, new_val))
+
+                    if updates:
+                        count = update_cells_batch(selected_ws, updates)
+                        st.success(f"✅ 已成功更新 {count} 個儲存格！")
+                        st.rerun()
+                    else:
+                        st.info("沒有任何內容變更。")
+
+# ==================== Tab 2: 整表篩選與批次修改 ====================
+with tab2:
+    fc1, fc2, fc3 = st.columns(3)
+    with fc1:
+        floor_filter = st.text_input("按樓層 (Remark) 篩選", placeholder="例如：8f")
+    with fc2:
+        status_options = ["全部"] + sorted(df[exp_status_col].dropna().unique().tolist()) if exp_status_col in df.columns else ["全部"]
+        status_filter = st.selectbox("到期狀態篩選", status_options)
+    with fc3:
+        site_options = ["全部"] + sorted(df[in_site_col].dropna().unique().tolist()) if in_site_col in df.columns else ["全部"]
+        site_filter = st.selectbox("在場狀態篩選", site_options)
+
+    view_df = df.copy()
+    if floor_filter.strip() and "Remark" in view_df.columns:
+        view_df = view_df[view_df["Remark"].str.contains(floor_filter.strip(), case=False, na=False)]
+    if status_filter != "全部" and exp_status_col in view_df.columns:
+        view_df = view_df[view_df[exp_status_col] == status_filter]
+    if site_filter != "全部" and in_site_col in view_df.columns:
+        view_df = view_df[view_df[in_site_col] == site_filter]
+
+    disabled_cols = ["_sheet_row"] + ([exp_status_col] if exp_status_col in headers else [])
+
+    edited_df = st.data_editor(
+        view_df,
+        use_container_width=True,
+        hide_index=True,
+        disabled=disabled_cols,
+        column_config={"_sheet_row": st.column_config.NumberColumn("行號", width="small")},
+        key=f"editor_{selected_ws}",
+    )
+
+    if st.button("💾 儲存所有表格修改", type="primary"):
+        merged_df = df.set_index("_sheet_row").copy()
+        merged_df.update(edited_df.set_index("_sheet_row"))
+
+        duplicate_errors = []
+        for check_col in [permit_col, owner_col]:
+            if check_col not in merged_df.columns:
+                continue
+            seen = {}
+            for s_row, val in merged_df[check_col].items():
+                key = normalize_key(val)
+                if not key:
+                    continue
+                if key in seen:
+                    duplicate_errors.append(f"{check_col} `{val}` 重複（第 {seen[key]} 行與第 {s_row} 行）")
+                    break
+                seen[key] = s_row
+
+        if duplicate_errors:
+            st.error("❌ 儲存取消：" + "；".join(duplicate_errors))
+        else:
+            updates = []
+            for idx in view_df.index:
+                sheet_row = int(view_df.loc[idx, "_sheet_row"])
+                for col_name in headers:
+                    if col_name in disabled_cols:
+                        continue
+                    old_val = str(view_df.loc[idx, col_name])
+                    new_val = str(edited_df.loc[idx, col_name])
+                    if new_val != old_val:
+                        updates.append((sheet_row, headers.index(col_name) + 1, new_val))
+
+            if updates:
+                count = update_cells_batch(selected_ws, updates)
+                st.success(f"✅ 已批次更新 {count} 個儲存格！")
+                st.rerun()
+            else:
+                st.info("未偵測到任何修改。")
+
+# ==================== Tab 3: 新增 / 覆蓋升降台 ====================
+with tab3:
+    st.info("💡 **雙重唯一規則**：`Permit No.` 與 `Owner No.` 皆為唯一。若其中任一編號已存在，儲存時將**直接覆蓋該行原有資料**（留空欄位保留舊值）。")
+
+    with st.form("add_or_overwrite_form"):
+        st.subheader(f"新增或覆蓋記錄至「{selected_ws}」")
+        ac1, ac2 = st.columns(2)
+        new_record = {}
+        for i, col_name in enumerate(headers):
+            if col_name == exp_status_col:
+                continue
+            target_col = ac1 if i % 2 == 0 else ac2
+            default_val = "1" if col_name == "QTY" else ("Y" if col_name == in_site_col else "")
+            new_record[col_name] = target_col.text_input(col_name, value=default_val, key=f"add_{col_name}")
+
+        if st.form_submit_button("💾 儲存（重複自動覆蓋）", type="primary", use_container_width=True):
+            raw_permit = new_record.get(permit_col, "").strip()
+            raw_owner = new_record.get(owner_col, "").strip()
+            norm_permit = normalize_key(raw_permit)
+            norm_owner = normalize_key(raw_owner)
+
+            if not norm_permit and not norm_owner:
+                st.error("請至少填寫 Permit No. 或 Owner No.")
+            else:
+                permit_row = existing_permits.get(norm_permit) if norm_permit else None
+                owner_row = existing_owners.get(norm_owner) if norm_owner else None
+
+                if permit_row and owner_row and permit_row != owner_row:
+                    st.error(
+                        f"❌ 編號衝突：Permit No. `{raw_permit}` 屬於第 {permit_row} 行，"
+                        f"但 Owner No. `{raw_owner}` 屬於第 {owner_row} 行！請核對後再儲存。"
+                    )
+                elif permit_row or owner_row:
+                    target_sheet_row = permit_row or owner_row
+                    old_row = df[df["_sheet_row"] == target_sheet_row].iloc[0]
+
+                    updates = []
+                    for col_name, new_val in new_record.items():
+                        if col_name == exp_status_col:
+                            continue
+                        if new_val.strip() != "" and new_val != str(old_row[col_name]):
+                            updates.append((target_sheet_row, headers.index(col_name) + 1, new_val))
+
+                    if updates:
+                        count = update_cells_batch(selected_ws, updates)
+                        st.success(f"🔄 偵測到重複編號，已覆蓋第 {target_sheet_row} 行（共更新 {count} 欄）！")
+                        st.rerun()
+                    else:
+                        st.info(f"資料已存在於第 {target_sheet_row} 行，且沒有需要更新的欄位。")
+                else:
+                    append_new_row(selected_ws, headers, new_record)
+                    st.success(f"✅ 已成功新增升降台（Permit: `{raw_permit}` / Owner: `{raw_owner}`）！")
+                    st.rerun()
