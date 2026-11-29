@@ -2,6 +2,7 @@ import re
 import streamlit as st
 import pandas as pd
 import requests
+from datetime import datetime, timedelta, timezone
 from pypdf import PdfReader
 
 st.set_page_config(page_title="鈞泰升降台管理系統", page_icon="🏗️", layout="wide")
@@ -185,7 +186,7 @@ def extract_form_fields(pdf_file):
 def resolve_form_column(headers, field_key):
     """以欄名別稱自動配對 PDF 欄位與 Google Sheets 欄位。"""
     aliases = {
-        "equipment_id": {"permitno", "ownerid", "ownersid", "equipmentid"},
+        "equipment_id": {"ownerid", "ownersid", "equipmentid", "ownerno"},
         "serial_no": {"sn", "serialno", "serialnumber"},
         "maker": {"maker", "manufacturer", "brand"},
         "model": {"model", "modelno", "modelnumber"},
@@ -196,14 +197,50 @@ def resolve_form_column(headers, field_key):
         "exam_date": {"examdate", "examinationdate", "dateofexamination", "testdate"},
         "exp_date": {"expdate", "expirydate", "expiredate", "expirationdate", "nextassessmentdate"},
         "certificate_no": {"certificateno", "certificatenumber", "certno"},
+        "permit_no": {"permitno"},
+        "owner_name": {"owner", "ownername"},
+        "appliance_type": {"typeofappliance", "typeappliance", "appliancetype"},
+        "qty": {"qty", "quantity"},
+        "form_no": {"formno", "formnumber"},
+        "enter_date": {"enterdate", "entrydate", "dateentered"},
+        "rpe_no": {"rpeno", "rpenumber"},
+        "in_site": {"insiteyx", "insite", "site"},
+        "remark": {"remark", "remarks"},
     }
     normalized_headers = {re.sub(r"[^a-z0-9]", "", str(header).lower()): header for header in headers}
+    # Form 4/5 Owner's ID is the BSL identifier and belongs in Owner No., not Permit No.
+    if field_key == "equipment_id":
+        for preferred in ("ownerno", "ownerid", "ownersid", "equipmentid"):
+            if preferred in normalized_headers:
+                return normalized_headers[preferred]
+        if "permitno" in normalized_headers:
+            return normalized_headers["permitno"]
     for alias in aliases.get(field_key, set()):
         if alias in normalized_headers:
             return normalized_headers[alias]
-    if field_key == "equipment_id" and "ownerno" in normalized_headers:
-        return normalized_headers["ownerno"]
     return None
+
+
+def column_number_to_letter(column_number):
+    """Convert 1-based Google Sheets column number to A1 column letters."""
+    result = ""
+    while column_number:
+        column_number, remainder = divmod(column_number - 1, 26)
+        result = chr(65 + remainder) + result
+    return result
+
+
+def next_permit_number(values):
+    """Return the next unused positive integer after the current maximum Permit No."""
+    used = set()
+    for value in values:
+        raw = str(value).strip()
+        if re.fullmatch(r"\d+(?:\.0+)?", raw):
+            used.add(int(float(raw)))
+    candidate = max(used, default=0) + 1
+    while candidate in used:
+        candidate += 1
+    return str(candidate)
 
 
 def resolve_date_column(headers, field_type):
@@ -621,8 +658,8 @@ with tab4:
                 "certificate_no": "Certificate No.",
             }
             if matches.empty:
-                st.warning(f"在「{selected_ws}」找不到設備 ID {extracted['equipment_id']}，以下可作為新設備資料預覽。")
-                st.caption("請逐項選擇要寫入的 Google Sheets 欄位；未從 PDF 辨認的欄位或未選擇的項目不會填入。")
+                st.warning(f"在「{selected_ws}」找不到 Owner No. {extracted['equipment_id']}，以下資料可新增為新設備。")
+                st.caption("請核對每個 PDF 欄位對應的 Google Sheets 欄位；固定資料及 Permit No. 會自動預填，Remark 留空。")
                 field_values = extracted["fields"]
                 importable_keys = [key for key in field_labels if field_values.get(key)]
                 skip_option = "— 不匯入 —"
@@ -631,8 +668,6 @@ with tab4:
                 with st.container(border=True):
                     for key in importable_keys:
                         default_col = resolve_form_column(headers, key)
-                        if key == "equipment_id" and not default_col:
-                            default_col = permit_col if permit_col in headers else None
                         default_index = column_options.index(default_col) if default_col in column_options else 0
                         selected_col = st.selectbox(
                             f"{field_labels[key]}：{field_values[key]}",
@@ -642,24 +677,70 @@ with tab4:
                         )
                         chosen_mappings[key] = None if selected_col == skip_option else selected_col
 
+                hk_today = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=8))).strftime("%d/%m/%Y")
+                permit_value = next_permit_number(df[permit_col].tolist() if permit_col in df.columns else [])
+                form_number = ",".join(re.sub(r"^Form\s*", "", form) for form in extracted["form_types"])
+                fixed_values = {
+                    "permit_no": permit_value,
+                    "owner_name": "鈞泰",
+                    "appliance_type": "Scissor Working Platform",
+                    "qty": "1",
+                    "form_no": form_number or "4,5",
+                    "enter_date": hk_today,
+                    "rpe_no": "RPE0659910",
+                    "in_site": "Y",
+                }
+                fixed_preview = []
+                fixed_targets = {}
+                for key, value in fixed_values.items():
+                    col = resolve_form_column(headers, key)
+                    fixed_targets[key] = col
+                    fixed_preview.append({"固定資料": key, "預填值": value, "Google Sheets 欄位": col or "未配對"})
+                st.markdown("**自動預填的固定資料**")
+                st.dataframe(pd.DataFrame(fixed_preview), use_container_width=True, hide_index=True)
+
                 mapping_targets = [column for column in chosen_mappings.values() if column]
+                mapping_targets += [column for column in fixed_targets.values() if column]
                 duplicate_targets = sorted({column for column in mapping_targets if mapping_targets.count(column) > 1})
                 if duplicate_targets:
-                    st.error("多個 PDF 欄位選了同一個表格欄位，請調整：" + "、".join(duplicate_targets))
+                    st.error("PDF 欄位與固定資料重複對應到同一欄，請檢查表頭設定：" + "、".join(duplicate_targets))
                 id_target = chosen_mappings.get("equipment_id")
                 if not id_target:
-                    st.warning("請將設備 ID 指定到 Permit No. 或合適的識別欄，否則無法安全新增記錄。")
-                add_confirmed = st.checkbox("我已核對 PDF 原件及上方欄位配對，確認新增至 Google Sheets。", key=f"new_vehicle_confirm_{selected_ws}")
-                if st.button("➕ 確認新增設備至 Google Sheets", type="primary", disabled=not (add_confirmed and id_target and not duplicate_targets), use_container_width=True, key=f"append_new_vehicle_{selected_ws}"):
+                    st.warning("請將 PDF 的 BSL Owner's ID 指定至 Google Sheets 的 Owner No. 欄。")
+
+                status_col = next((h for h in headers if re.sub(r"[^a-z0-9]", "", str(h).lower()) == "expinamonth"), None)
+                expiry_col = resolve_form_column(headers, "exp_date")
+                next_sheet_row = int(df["_sheet_row"].max()) + 1 if not df.empty else None
+                formula_ready = bool(status_col and expiry_col and next_sheet_row)
+                if not formula_ready:
+                    st.warning("無法安全建立 Exp. In a month 公式：需有 Exp. Date 欄、Exp. In a month 欄及可判斷的新資料列號。")
+                else:
+                    expiry_letter = column_number_to_letter(headers.index(expiry_col) + 1)
+                    status_formula = f'=IF({expiry_letter}{next_sheet_row}-TODAY()<=7,"即將到期","末到期")'
+                    st.caption(f"Exp. In a month 會寫入第 {next_sheet_row} 列公式：{status_formula}")
+
+                add_confirmed = st.checkbox("我已核對 PDF、固定預填資料及欄位配對，確認新增至 Google Sheets。", key=f"new_vehicle_confirm_{selected_ws}")
+                required_fixed = ["permit_no", "owner_name", "appliance_type", "qty", "form_no", "enter_date", "rpe_no", "in_site"]
+                missing_fixed = [key for key in required_fixed if not fixed_targets.get(key)]
+                can_append = add_confirmed and id_target and not duplicate_targets and formula_ready and not missing_fixed
+                if missing_fixed:
+                    st.warning("找不到以下固定欄位標題，暫不能新增：" + "、".join(missing_fixed))
+                if st.button("➕ 確認新增設備至 Google Sheets", type="primary", disabled=not can_append, use_container_width=True, key=f"append_new_vehicle_{selected_ws}"):
                     new_record = {header: "" for header in headers}
                     for key, column in chosen_mappings.items():
                         if column and field_values.get(key) is not None:
                             new_record[column] = str(field_values[key])
-                    if "QTY" in new_record and not new_record["QTY"]:
-                        new_record["QTY"] = "1"
+                    for key, value in fixed_values.items():
+                        column = fixed_targets.get(key)
+                        if column:
+                            new_record[column] = value
+                    new_record[status_col] = status_formula
+                    remark_col = resolve_form_column(headers, "remark")
+                    if remark_col:
+                        new_record[remark_col] = ""
                     try:
                         append_new_row(selected_ws, headers, new_record)
-                        st.success(f"已新增設備 {extracted['equipment_id']} 至工作表「{selected_ws}」。未能從 PDF 取得的欄位保持空白。")
+                        st.success(f"已新增設備：Permit No. {permit_value}、Owner No. {extracted['equipment_id']}。未能從 PDF 取得的欄位保持空白。")
                         st.rerun()
                     except Exception as e:
                         st.error(f"新增設備失敗：{e}")
