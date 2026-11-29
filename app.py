@@ -2,6 +2,7 @@ import re
 import streamlit as st
 import pandas as pd
 import requests
+from pypdf import PdfReader
 
 st.set_page_config(page_title="鈞泰升降台管理系統", page_icon="🏗️", layout="wide")
 
@@ -110,6 +111,45 @@ def update_cells_batch(ws_name, updates):
     return data.get("updated", len(updates))
 
 
+def extract_form_fields(pdf_file):
+    """從可搜尋文字的 Form 4 / Form 5 PDF 擷取設備 ID、檢驗日及翻驗日。"""
+    reader = PdfReader(pdf_file)
+    page_texts = [page.extract_text() or "" for page in reader.pages]
+    text = "\n".join(page_texts)
+    if not text.strip():
+        raise ValueError("PDF 沒有可讀取的文字層；請上載可搜尋文字的 PDF，掃描版 OCR 暫不支援。")
+
+    form_types = []
+    for page_text in page_texts:
+        match = re.search(r"\bFORM\s*([45])\b", page_text, re.IGNORECASE)
+        if match:
+            form_types.append(f"Form {match.group(1)}")
+
+    id_match = re.search(r"Owner['’]?s\s*ID\s*:\s*([A-Z0-9-]+)", text, re.IGNORECASE)
+    if not id_match:
+        raise ValueError("找不到 Owner's ID，請確認 PDF 清晰並包含設備編號。")
+
+    exam_match = re.search(
+        r"(?:certify that on|thoroughly examined by me on)\s*(\d{1,2}/\d{1,2}/\d{4})",
+        text, re.IGNORECASE,
+    )
+    if not exam_match:
+        # Form 5 的檢驗日期表格欄位作為備援
+        exam_match = re.search(r"Date of\s+examination\s+(\d{1,2}/\d{1,2}/\d{4})", text, re.IGNORECASE)
+
+    expiry_match = re.search(
+        r"(?:翻驗日期|Next Assessment Date)\s*[:：]?\s*(\d{1,2}/\d{1,2}/\d{4})",
+        text, re.IGNORECASE,
+    )
+    return {
+        "form_types": list(dict.fromkeys(form_types)),
+        "equipment_id": id_match.group(1).strip().upper(),
+        "exam_date": exam_match.group(1) if exam_match else None,
+        "exp_date": expiry_match.group(1) if expiry_match else None,
+        "page_count": len(reader.pages),
+    }
+
+
 def append_new_row(ws_name, headers, new_row_dict):
     payload = {
         "token": API_TOKEN,
@@ -189,11 +229,12 @@ if "Remark" in active_df.columns:
 
 st.divider()
 
-tab0, tab1, tab2, tab3 = st.tabs([
+tab0, tab1, tab2, tab3, tab4 = st.tabs([
     "🏢 各樓層車輛分佈",
     "📱 快速單筆修改",
     "📊 整表篩選與批次修改",
     "➕ 新增 / 覆蓋升降台",
+    "📄 Form 4 / 5 日期更新",
 ])
 
 # ==================== Tab 0: 各樓層車輛分佈 ====================
@@ -448,6 +489,75 @@ with tab2:
                 st.rerun()
             else:
                 st.info("未偵測到任何修改。")
+
+
+# ==================== Tab 4: Form 4 / Form 5 日期更新 ====================
+with tab4:
+    st.subheader("📄 上載 Form 4 / Form 5")
+    st.caption("上載後會辨認 Owner's ID、Exam Date 及 Expiry Date。核對設備和日期後，才會寫入 Google Sheets。")
+    uploaded_pdf = st.file_uploader("選擇 Form 4 / Form 5 PDF", type=["pdf"], key="form_pdf_uploader")
+
+    if uploaded_pdf is not None:
+        try:
+            extracted = extract_form_fields(uploaded_pdf)
+            st.success("已完成 PDF 文字辨識。辨識結果請先核對原件。")
+            st.write("表格類型：" + ("、".join(extracted["form_types"]) if extracted["form_types"] else "未能判斷"))
+            st.write(f"頁數：{extracted['page_count']}")
+            p1, p2, p3 = st.columns(3)
+            p1.metric("Owner's ID", extracted["equipment_id"])
+            p2.metric("Exam Date", extracted["exam_date"] or "未辨認")
+            p3.metric("Expiry Date", extracted["exp_date"] or "未辨認")
+
+            if "Exam. Date" not in headers or "Exp. Date" not in headers:
+                st.error("此工作表需要同時包含 `Exam. Date` 及 `Exp. Date` 欄位，才可使用此功能。")
+            else:
+                normalized_id = normalize_key(extracted["equipment_id"])
+                matches = df[
+                    df[permit_col].apply(normalize_key).eq(normalized_id)
+                    | df[owner_col].apply(normalize_key).eq(normalized_id)
+                ].copy()
+                if matches.empty:
+                    st.warning(f"工作表「{selected_ws}」找不到 Permit No. 或 Owner No. 等於 {extracted['equipment_id']} 的記錄。請確認 ID 或切換工作表。")
+                else:
+                    match_options = matches.apply(
+                        lambda r: f"Permit #{str(r.get(permit_col, '')).strip() or '—'} · Owner {str(r.get(owner_col, '')).strip() or '—'} · S/N {str(r.get('S/N', '')).strip() or '—'} · 第 {int(r['_sheet_row'])} 行",
+                        axis=1,
+                    ).tolist()
+                    chosen_idx = st.selectbox("確認要更新的升降台", range(len(match_options)), format_func=lambda i: match_options[i], key="form_pdf_target")
+                    chosen_row = matches.iloc[chosen_idx]
+                    st.write("目前表格值：")
+                    current1, current2 = st.columns(2)
+                    current1.caption(f"Exam. Date：{chosen_row['Exam. Date']}")
+                    current2.caption(f"Exp. Date：{chosen_row['Exp. Date']}")
+
+                    date1, date2 = st.columns(2)
+                    exam_value = date1.text_input("確認 Exam. Date（DD/MM/YYYY）", value=extracted["exam_date"] or "", key="form_exam_date")
+                    exp_value = date2.text_input("確認 Exp. Date（DD/MM/YYYY）", value=extracted["exp_date"] or "", key="form_exp_date")
+                    confirmed = st.checkbox("我已核對 PDF 原件及以上設備編號、日期，確認更新 Google Sheets。", key="form_update_confirm")
+                    if st.button("✅ 確認更新日期", type="primary", disabled=not confirmed, key="form_update_button"):
+                        date_pattern = re.compile(r"^\d{1,2}/\d{1,2}/\d{4}$")
+                        invalid = [name for name, value in [("Exam. Date", exam_value), ("Exp. Date", exp_value)] if value.strip() and not date_pattern.fullmatch(value.strip())]
+                        if invalid:
+                            st.error("日期格式不正確：" + "、".join(invalid) + "。請使用 DD/MM/YYYY。")
+                        elif not exam_value.strip() and not exp_value.strip():
+                            st.error("沒有可更新的日期。")
+                        else:
+                            row_number = int(chosen_row["_sheet_row"])
+                            updates = []
+                            for col_name, value in [("Exam. Date", exam_value.strip()), ("Exp. Date", exp_value.strip())]:
+                                if value and value != str(chosen_row[col_name]).strip():
+                                    updates.append((row_number, headers.index(col_name) + 1, value))
+                            if not updates:
+                                st.info("日期與目前資料相同，無需更新。")
+                            else:
+                                try:
+                                    count = update_cells_batch(selected_ws, updates)
+                                    st.success(f"已更新第 {row_number} 行的檢驗日期資料（{count} 個儲存格）。")
+                                    st.rerun()
+                                except Exception as e:
+                                    st.error(f"更新失敗：{e}")
+        except Exception as e:
+            st.error(f"無法辨認 PDF：{e}")
 
 # ==================== Tab 3: 新增 / 覆蓋升降台 ====================
 with tab3:
