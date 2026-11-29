@@ -125,7 +125,17 @@ def append_new_row(ws_name, headers, new_row_dict):
 
 
 # ==================== 主畫面 ====================
+st.markdown("""
+<style>
+  .block-container {padding-top: 1.4rem; padding-bottom: 2.5rem; max-width: 1500px;}
+  [data-testid="stMetric"] {background: #f5f8fc; border: 1px solid #e6edf5; padding: 14px 16px; border-radius: 12px;}
+  div[data-testid="stTabs"] button {font-weight: 650;}
+  div[data-testid="stForm"] {border: 1px solid #e3eaf2; border-radius: 12px; padding: 1rem;}
+  @media (max-width: 700px) { .block-container {padding-left: 1rem; padding-right: 1rem;} }
+</style>
+""", unsafe_allow_html=True)
 st.title("🏗️ 鈞泰升降台總表管理")
+st.caption("快速查看設備位置、調動樓層及管理升降台資料")
 
 try:
     ws_names = get_worksheet_names()
@@ -233,10 +243,48 @@ with tab0:
 
         # 點選指定樓層查看詳細清單
         st.divider()
-        pick_floor = st.selectbox("🔍 查看指定樓層詳細資料", ["全部樓層"] + unique_floors)
+        st.subheader("🔎 樓層設備清單")
+        pick_floor = st.selectbox("查看哪個樓層", ["全部樓層"] + unique_floors, key="floor_detail_pick")
         detail_df = floor_df if pick_floor == "全部樓層" else floor_df[floor_df["_floor"] == pick_floor]
         show_cols = [c for c in [permit_col, owner_col, "Model", "Remark", exp_status_col, "Exp. Date", in_site_col] if c in detail_df.columns]
         st.dataframe(detail_df[show_cols], use_container_width=True, hide_index=True)
+
+        # 快速調動樓層：僅更新 Remark 欄，不必進入整筆資料編輯
+        st.divider()
+        st.subheader("🚚 快速調動樓層")
+        st.caption("選擇升降台和新樓層後按儲存，只會更新該筆資料的 Remark（樓層 / 位置）。")
+        if "Remark" not in headers:
+            st.warning("目前工作表沒有 Remark 欄位，無法使用樓層調動功能。")
+        elif active_df.empty:
+            st.info("目前沒有可調動的升降台記錄。")
+        else:
+            move_options = active_df.apply(
+                lambda r: f"Permit #{str(r.get(permit_col, '')).strip() or '—'}  ·  Owner {str(r.get(owner_col, '')).strip() or '—'}  ·  目前：{normalize_floor(r.get('Remark', ''))}",
+                axis=1,
+            ).tolist()
+            move_floors = [f for f in unique_floors if f != "未填寫"]
+            common_floor_choices = sorted(set(move_floors + ["GF", "1F", "2F", "3F", "4F", "5F", "6F", "7F", "8F", "9F", "10F"]), key=floor_sort_key)
+            with st.form("quick_floor_move_form"):
+                move_idx = st.selectbox("選擇要調動的升降台", range(len(move_options)), format_func=lambda i: move_options[i], key="move_vehicle")
+                move_row = active_df.iloc[move_idx]
+                current_floor = normalize_floor(move_row.get("Remark", ""))
+                floor_choices = [f for f in common_floor_choices if f != current_floor] + ["自訂樓層"]
+                target_choice = st.selectbox("新樓層 / 位置", floor_choices, key="move_target_floor")
+                custom_floor_input = st.text_input("自訂樓層名稱（選「自訂樓層」時填寫）", placeholder="例如：B3、12F、天台", key="move_custom_floor")
+                if st.form_submit_button("📍 確認調動樓層", type="primary", use_container_width=True):
+                    new_floor = normalize_floor(custom_floor_input) if target_choice == "自訂樓層" else target_choice
+                    if not new_floor or new_floor == "未填寫":
+                        st.error("請輸入有效的新樓層名稱。")
+                    elif new_floor == current_floor:
+                        st.info("新樓層與目前位置相同，無需更新。")
+                    else:
+                        row_number = int(move_row["_sheet_row"])
+                        try:
+                            count = update_cells_batch(selected_ws, [(row_number, headers.index("Remark") + 1, new_floor)])
+                            st.success(f"已將設備由 {current_floor} 調動至 {new_floor}（更新 {count} 個儲存格）。")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"樓層更新失敗：{e}")
 
         # 一鍵複製純文字格式（適合發送 WhatsApp / Telegram）
         with st.expander("📋 複製樓層分佈文字清單（WhatsApp / Telegram 用）"):
