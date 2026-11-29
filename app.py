@@ -1,9 +1,15 @@
 import re
+import io
+import json
+import mimetypes
 import streamlit as st
 import pandas as pd
 import requests
 from datetime import datetime, timedelta, timezone
 from pypdf import PdfReader
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseUpload
 
 st.set_page_config(page_title="鈞泰升降台管理系統", page_icon="🏗️", layout="wide")
 
@@ -269,6 +275,72 @@ def append_new_row(ws_name, headers, new_row_dict):
     st.cache_data.clear()
 
 
+def get_drive_configured():
+    return bool(configured_drive_folder_id() and st.secrets.get("gcp_service_account"))
+
+
+@st.cache_resource
+def get_drive_service(service_account_json):
+    credentials = service_account.Credentials.from_service_account_info(
+        json.loads(service_account_json),
+        scopes=["https://www.googleapis.com/auth/drive"],
+    )
+    return build("drive", "v3", credentials=credentials, cache_discovery=False)
+
+
+def configured_drive_folder_id():
+    raw = str(st.secrets.get("drive_folder_id", "12qt7Y_EdsT58hSy-zlU6quJtJySfQL7_")).strip()
+    match = re.search(r"/folders/([A-Za-z0-9_-]+)", raw)
+    return match.group(1) if match else raw
+
+
+def list_equipment_photos(drive_service, folder_id):
+    files = []
+    page_token = None
+    while True:
+        response = drive_service.files().list(
+            q=f"'{folder_id}' in parents and trashed = false",
+            fields="nextPageToken,files(id,name,mimeType,webViewLink,createdTime,size)",
+            pageSize=1000,
+            pageToken=page_token,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        ).execute()
+        files.extend(response.get("files", []))
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            return files
+
+
+def upload_equipment_photo(drive_service, folder_id, uploaded_file, filename):
+    content_type = uploaded_file.type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    media = MediaIoBaseUpload(io.BytesIO(uploaded_file.getvalue()), mimetype=content_type, resumable=True)
+    return drive_service.files().create(
+        body={"name": filename, "parents": [folder_id]},
+        media_body=media,
+        fields="id,name,webViewLink,createdTime",
+        supportsAllDrives=True,
+    ).execute()
+
+
+def photo_owner_from_filename(filename, owner_numbers):
+    normalized_name = str(filename).strip().upper()
+    for owner_number in sorted(owner_numbers, key=len, reverse=True):
+        owner = normalize_key(owner_number)
+        if owner and re.match(rf"^{re.escape(owner)}(?:$|[_\-.])", normalized_name):
+            return owner
+    return None
+
+
+def safe_photo_stem(owner_number, stem):
+    owner = normalize_key(owner_number)
+    candidate = str(stem).strip().replace("\\", "/").split("/")[-1]
+    candidate = re.sub(r"[^A-Za-z0-9._-]+", "_", candidate).strip("._-")
+    if not candidate.upper().startswith(owner + "_"):
+        raise ValueError(f"檔名必須以 {owner}_ 開頭，確保相片能正確歸到設備。")
+    return candidate
+
+
 # ==================== 主畫面 ====================
 st.markdown("""
 <style>
@@ -340,12 +412,13 @@ for metric_col, (metric_label, metric_value) in zip(st.columns(len(summary_metri
 
 st.divider()
 
-tab0, tab1, tab2, tab3, tab4 = st.tabs([
+tab0, tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "🏢 各樓層車輛分佈",
     "📱 快速單筆修改",
     "📊 整表篩選與批次修改",
     "➕ 新增 / 覆蓋升降台",
     "📄 Form 4 / 5 日期更新",
+    "📸 設備相片",
 ])
 
 # ==================== Tab 0: 各樓層車輛分佈 ====================
@@ -883,3 +956,161 @@ with tab3:
                     append_new_row(selected_ws, headers, new_record)
                     st.success(f"✅ 已成功新增升降台（Permit: `{raw_permit}` / Owner: `{raw_owner}`）！")
                     st.rerun()
+
+
+# ==================== Tab 5: 設備相片上載與統計 ====================
+with tab5:
+    st.subheader("📸 設備相片：手機拍攝、上載及缺相統計")
+    st.caption("相片會直接存入指定 Google Drive 資料夾；檔名固定以 Owner No. 開頭，用於統計每部設備的相片數。")
+
+    if owner_col not in df.columns:
+        st.error("目前工作表找不到 `Owner No.` 欄，不能按設備統計相片。")
+    elif not get_drive_configured():
+        st.warning("Drive 尚未設定服務帳戶憑證。請依照專案中的 `GOOGLE_DRIVE_SETUP.md` 設定 Streamlit Secrets；未完成前不會啟用上載或顯示即時統計。")
+    else:
+        try:
+            service_account_json = json.dumps(dict(st.secrets["gcp_service_account"]), sort_keys=True)
+            drive_service = get_drive_service(service_account_json)
+            folder_id = configured_drive_folder_id()
+            drive_files = [
+                item for item in list_equipment_photos(drive_service, folder_id)
+                if str(item.get("mimeType", "")).startswith("image/")
+            ]
+
+            equipment = df[df[owner_col].apply(lambda value: bool(normalize_key(value)))].copy()
+            owner_numbers = list(dict.fromkeys(equipment[owner_col].apply(normalize_key).tolist()))
+            photo_counts = {owner: 0 for owner in owner_numbers}
+            photos_by_owner = {owner: [] for owner in owner_numbers}
+            for drive_file in drive_files:
+                owner = photo_owner_from_filename(drive_file.get("name", ""), owner_numbers)
+                if owner:
+                    photo_counts[owner] += 1
+                    photos_by_owner[owner].append(drive_file)
+
+            zero_photo_owners = {owner for owner, count in photo_counts.items() if count == 0}
+            stats_rows = []
+            for _, equipment_row in equipment.iterrows():
+                owner = normalize_key(equipment_row.get(owner_col, ""))
+                stats_rows.append({
+                    "Permit No.": str(equipment_row.get(permit_col, "")).strip(),
+                    "Owner No.": owner,
+                    "Model": str(equipment_row.get("Model", "")).strip(),
+                    "Remark / 位置": str(equipment_row.get("Remark", "")).strip(),
+                    "相片數": photo_counts.get(owner, 0),
+                    "狀態": "未有相片" if photo_counts.get(owner, 0) == 0 else "已上載",
+                })
+            stats_df = pd.DataFrame(stats_rows)
+
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Drive 資料夾相片總數", len(drive_files))
+            m2.metric("已對應設備相片", sum(photo_counts.values()))
+            m3.metric("零相片設備", len(zero_photo_owners))
+            st.caption("統計只涵蓋 Google Sheet 中已填 Owner No. 的設備；無法按 Owner No. 配對的 Drive 圖片不計入設備相片數。")
+
+            st.markdown("**各設備相片狀況**")
+            st.dataframe(
+                stats_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config={"相片數": st.column_config.NumberColumn("相片數", format="%d")},
+            )
+            with st.expander(f"⚠️ 零相片設備清單（{len(zero_photo_owners)} 部）", expanded=True):
+                zero_df = stats_df[stats_df["相片數"] == 0] if not stats_df.empty else stats_df
+                if zero_df.empty:
+                    st.success("所有有 Owner No. 的設備至少已有一張相片。")
+                else:
+                    st.dataframe(zero_df, use_container_width=True, hide_index=True)
+
+            st.divider()
+            st.markdown("**拍攝或選擇相片**")
+            unique_equipment = equipment.drop_duplicates(subset=[owner_col], keep="first")
+            owner_options = unique_equipment[owner_col].apply(normalize_key).tolist()
+            photo_widget_version_key = f"photo_upload_version_{selected_ws}"
+            photo_widget_version = st.session_state.get(photo_widget_version_key, 0)
+            owner_labels = {
+                normalize_key(row[owner_col]): f"{normalize_key(row[owner_col])}  ·  Permit {str(row.get(permit_col, '—')).strip() or '—'}  ·  {str(row.get('Model', '')).strip()}"
+                for _, row in unique_equipment.iterrows()
+            }
+            if owner_options:
+                selected_owner = st.selectbox(
+                    "選擇相片所屬設備 (Owner No.)",
+                    owner_options,
+                    format_func=lambda owner: owner_labels.get(owner, owner),
+                    key=f"photo_owner_{selected_ws}",
+                )
+            else:
+                selected_owner = ""
+                st.warning("目前工作表沒有已填寫 Owner No. 的設備，因此不能把相片安全地對應到設備。")
+            capture = st.camera_input(
+                "直接用手機相機拍攝",
+                key=f"equipment_camera_{selected_ws}_{photo_widget_version}",
+            )
+            picked_files = st.file_uploader(
+                "或從手機相簿選擇相片（可多選）",
+                type=["jpg", "jpeg", "png", "webp", "heic"],
+                accept_multiple_files=True,
+                key=f"equipment_photo_files_{selected_ws}_{photo_widget_version}",
+            )
+            upload_items = ([capture] if capture is not None else []) + list(picked_files or [])
+
+            if upload_items:
+                today_hk = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=8))).strftime("%Y%m%d")
+                existing_today = [
+                    f for f in photos_by_owner.get(selected_owner, [])
+                    if str(f.get("name", "")).upper().startswith(f"{selected_owner}_{today_hk}_".upper())
+                ]
+                first_sequence = len(existing_today) + 1
+                photo_names = []
+                name_errors = []
+                for index, photo in enumerate(upload_items):
+                    extension = mimetypes.guess_extension(photo.type or "") or ".jpg"
+                    if extension == ".jpe":
+                        extension = ".jpg"
+                    suggested_stem = f"{selected_owner}_{today_hk}_{first_sequence + index:02d}"
+                    edited_stem = st.text_input(
+                        f"相片 {index + 1} 檔名（不含副檔名）：{photo.name}",
+                        value=suggested_stem,
+                        key=f"photo_filename_{selected_ws}_{photo_widget_version}_{index}_{photo.name}",
+                    )
+                    try:
+                        photo_names.append(safe_photo_stem(selected_owner, edited_stem) + extension)
+                    except ValueError as error:
+                        photo_names.append(None)
+                        name_errors.append(str(error))
+
+                existing_names = {str(item.get("name", "")).casefold() for item in drive_files}
+                selected_names = set()
+                for filename in photo_names:
+                    if filename and filename.casefold() in existing_names:
+                        name_errors.append(f"Drive 資料夾已存在檔名 `{filename}`，請修改相片檔名。")
+                    if filename and filename.casefold() in selected_names:
+                        name_errors.append(f"本次選取的相片檔名重複：`{filename}`。")
+                    if filename:
+                        selected_names.add(filename.casefold())
+                if name_errors:
+                    for error in name_errors:
+                        st.error(error)
+                else:
+                    st.caption("上載前檔名預覽：" + "、".join(photo_names))
+                confirmed_upload = st.checkbox(
+                    "我已確認所選設備及檔名，現在上載至 Google Drive。",
+                    key=f"photo_upload_confirm_{selected_ws}_{photo_widget_version}",
+                )
+                if st.button(
+                    f"⬆️ 上載 {len(upload_items)} 張相片",
+                    type="primary",
+                    disabled=not confirmed_upload or bool(name_errors) or not selected_owner,
+                    use_container_width=True,
+                    key=f"photo_upload_button_{selected_ws}",
+                ):
+                    try:
+                        uploaded = []
+                        for photo, filename in zip(upload_items, photo_names):
+                            uploaded.append(upload_equipment_photo(drive_service, folder_id, photo, filename))
+                        st.success(f"已上載 {len(uploaded)} 張相片至指定 Drive 資料夾：" + "、".join(item["name"] for item in uploaded))
+                        st.session_state[photo_widget_version_key] = photo_widget_version + 1
+                        st.rerun()
+                    except Exception as error:
+                        st.error(f"上載失敗：{error}")
+        except Exception as error:
+            st.error(f"無法讀取指定 Google Drive 資料夾或建立上載連線：{error}")
