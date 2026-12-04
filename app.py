@@ -1,11 +1,16 @@
 import re
 import base64
 import mimetypes
+from io import BytesIO
+from pathlib import Path
 import streamlit as st
 import pandas as pd
 import requests
 from datetime import datetime, timedelta, timezone
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen import canvas
 
 st.set_page_config(page_title="鈞泰升降台管理系統", page_icon="🏗️", layout="wide")
 
@@ -334,6 +339,116 @@ def safe_photo_stem(owner_number, stem):
     return candidate
 
 
+def form1_display_value(value):
+    """Convert a sheet value to clean display text without exposing NaN."""
+    if value is None or pd.isna(value):
+        return ""
+    text = str(value).strip()
+    return "" if text.upper() in {"NAN", "NONE"} else text
+
+
+def wrap_form1_address(address, max_width=132, font_size=8.5, max_lines=3):
+    """Wrap an installation address to the three available dotted lines."""
+    text = str(address or "").replace("\r", "").strip()
+    if not text:
+        return []
+    lines = []
+    current = ""
+    for paragraph in text.split("\n"):
+        for char in paragraph:
+            candidate = current + char
+            if current and pdfmetrics.stringWidth(candidate, "Form1CJK", font_size) > max_width:
+                lines.append(current)
+                current = char
+            else:
+                current = candidate
+        if current:
+            lines.append(current)
+            current = ""
+    if len(lines) > max_lines:
+        raise ValueError("安裝地址太長，請縮短至表格左上方可容納的三行。")
+    return lines
+
+
+def generate_form1_pdf(record, headers, owner_number, owner_name, installation_address):
+    """Overlay verified Sheet values onto the provided Form 1 PDF template."""
+    asset_dir = Path(__file__).resolve().parent / "assets"
+    template_path = asset_dir / "LALG-F1.pdf"
+    font_path = asset_dir / "WenQuanYiMicroHei-Regular.ttf"
+    if not template_path.is_file() or not font_path.is_file():
+        raise FileNotFoundError("找不到 Form 1 PDF 樣板或中文字型檔，請確認 assets 資料夾已部署。")
+    if "Form1CJK" not in pdfmetrics.getRegisteredFontNames():
+        pdfmetrics.registerFont(TTFont("Form1CJK", str(font_path)))
+
+    def sheet_value(field_key):
+        column = resolve_form_column(headers, field_key)
+        return form1_display_value(record.get(column, "")) if column else ""
+
+    maker = sheet_value("maker")
+    model = sheet_value("model")
+    serial = sheet_value("serial_no")
+    descriptions = [
+        f"Maker: {maker}" if maker else "",
+        f"Model: {model}" if model else "",
+        f"Serial No.: {serial}" if serial else "",
+        f"Owner's ID: {normalize_key(owner_number)}",
+    ]
+    address_lines = wrap_form1_address(installation_address)
+
+    reader = PdfReader(str(template_path))
+    if len(reader.pages) != 1:
+        raise ValueError("Form 1 樣板應為一頁 PDF；請檢查 assets/LALG-F1.pdf。")
+    writer = PdfWriter()
+    writer.clone_document_from_reader(reader)
+    page = writer.pages[0]
+    page.transfer_rotation_to_content()
+    page_width = float(page.mediabox.width)
+    page_height = float(page.mediabox.height)
+
+    overlay_buffer = BytesIO()
+    pdf = canvas.Canvas(overlay_buffer, pagesize=(page_width, page_height), pageCompression=1)
+    pdf.setFillColorRGB(0, 0, 0)
+
+    # Owner and installation address are placed on the existing dotted lines.
+    if owner_name:
+        name_font_size = 9
+        while pdfmetrics.stringWidth(str(owner_name), "Form1CJK", name_font_size) > 132 and name_font_size > 6:
+            name_font_size -= 0.5
+        pdf.setFont("Form1CJK", name_font_size)
+        pdf.drawString(59, 493, str(owner_name))
+    pdf.setFont("Form1CJK", 9)
+    for address_line, y_position in zip(address_lines, (420, 406, 392)):
+        pdf.drawString(59, y_position, address_line)
+
+    # Match the example PDF: identify the appliance on four lines and show the
+    # yes/no safety-status prompt. Inspection date and signature stay blank.
+    row_y_positions = (214, 193, 172, 151, 130, 109)
+    for index, description in enumerate(descriptions):
+        if description:
+            description_font_size = 8.5
+            while pdfmetrics.stringWidth(description, "Form1CJK", description_font_size) > 150 and description_font_size > 6:
+                description_font_size -= 0.5
+            pdf.setFont("Form1CJK", description_font_size)
+            pdf.drawString(60, row_y_positions[index], description)
+    pdf.setFont("Form1CJK", 8)
+    result_text = "是／否 處於安全操作狀態"
+    for y_position in row_y_positions:
+        pdf.drawString(333, y_position, result_text)
+
+    pdf.save()
+    overlay_buffer.seek(0)
+    page.merge_page(PdfReader(overlay_buffer).pages[0])
+    # Flatten the output so empty AcroForm widgets do not show through in
+    # viewers and the completed form cannot be accidentally edited.
+    if "/Annots" in page:
+        del page["/Annots"]
+    if "/AcroForm" in writer._root_object:
+        del writer._root_object["/AcroForm"]
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
 # ==================== 主畫面 ====================
 st.markdown("""
 <style>
@@ -405,13 +520,14 @@ for metric_col, (metric_label, metric_value) in zip(st.columns(len(summary_metri
 
 st.divider()
 
-tab0, tab1, tab2, tab3, tab4, tab5 = st.tabs([
+tab0, tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "🏢 各樓層車輛分佈",
     "📱 快速單筆修改",
     "📊 整表篩選與批次修改",
     "➕ 新增 / 覆蓋升降台",
     "📄 Form 4 / 5 日期更新",
     "📸 設備相片",
+    "🧾 表格一生成",
 ])
 
 # ==================== Tab 0: 各樓層車輛分佈 ====================
@@ -1107,3 +1223,100 @@ with tab5:
                         st.error(f"上載失敗：{error}")
         except Exception as error:
             st.error(f"無法讀取指定 Google Drive 資料夾或建立上載連線：{error}")
+
+
+# ==================== Tab 6: 表格一 PDF 生成 ====================
+with tab6:
+    st.subheader("🧾 根據 Owner No. 產生表格一")
+    st.caption("輸入 Owner No. 後，系統會從目前 Google Sheet 讀取設備資料，套用你提供的 Form 1 樣板。")
+    st.info("依照你提供的示例，檢查結果欄會顯示「是／否 處於安全操作狀態」供檢查時確認；實際檢查日期及檢查者簽署欄會留白，不會以 Form 4/5 的檢驗日期代填。")
+
+    if owner_col not in df.columns:
+        st.error("目前工作表找不到 `Owner No.` 欄，不能按 Owner ID 查找設備。")
+    else:
+        form1_owner_input = st.text_input(
+            "輸入 Owner ID / Owner No.",
+            placeholder="例如：BSL3191",
+            key=f"form1_owner_search_{selected_ws}",
+        )
+        form1_owner_key = normalize_key(form1_owner_input)
+        if form1_owner_key:
+            form1_matches = df[df[owner_col].apply(normalize_key).eq(form1_owner_key)].copy()
+            if form1_matches.empty:
+                st.warning(f"在工作表「{selected_ws}」找不到 Owner No. {form1_owner_key}。請核對編號，或先切換到正確工作表。")
+            else:
+                if len(form1_matches) > 1:
+                    form1_options = form1_matches.apply(
+                        lambda row: f"Permit #{str(row.get(permit_col, '')).strip() or '—'} · {str(row.get('Model', '')).strip()} · S/N {str(row.get('S/N', '')).strip()} · 第 {int(row['_sheet_row'])} 行",
+                        axis=1,
+                    ).tolist()
+                    form1_selected_index = st.selectbox(
+                        "此 Owner ID 有多筆資料，請選擇正確設備",
+                        range(len(form1_options)),
+                        format_func=lambda index: form1_options[index],
+                        key=f"form1_duplicate_pick_{selected_ws}_{form1_owner_key}",
+                    )
+                    form1_record = form1_matches.iloc[form1_selected_index]
+                else:
+                    form1_record = form1_matches.iloc[0]
+
+                owner_name_col = resolve_form_column(headers, "owner_name")
+                name_from_sheet = form1_display_value(form1_record.get(owner_name_col, "")) if owner_name_col else ""
+                default_owner_name = name_from_sheet or "鈞泰"
+                address_aliases = {"address", "addressofinstallation", "installationaddress", "siteaddress", "projectaddress"}
+                address_col = next(
+                    (
+                        header for header in headers
+                        if re.sub(r"[^a-z0-9]", "", str(header).lower()) in address_aliases
+                    ),
+                    None,
+                )
+                address_from_sheet = form1_display_value(form1_record.get(address_col, "")) if address_col else ""
+                default_address = address_from_sheet or "威爾斯親王醫院重建計劃第二期\n(第一階段)"
+
+                st.markdown("**將填入表格一的設備資料**")
+                preview_items = [
+                    ("Owner ID", form1_owner_key),
+                    ("Maker", form1_display_value(form1_record.get(resolve_form_column(headers, "maker"), "")) if resolve_form_column(headers, "maker") else ""),
+                    ("Model", form1_display_value(form1_record.get(resolve_form_column(headers, "model"), "")) if resolve_form_column(headers, "model") else ""),
+                    ("Serial No.", form1_display_value(form1_record.get(resolve_form_column(headers, "serial_no"), "")) if resolve_form_column(headers, "serial_no") else ""),
+                ]
+                st.dataframe(pd.DataFrame(preview_items, columns=["欄位", "Google Sheet 資料"]), use_container_width=True, hide_index=True)
+
+                with st.expander("確認擁有人及安裝地址", expanded=True):
+                    form1_owner_name = st.text_input(
+                        "Name of owner 擁有人姓名",
+                        value=default_owner_name,
+                        key=f"form1_owner_name_{selected_ws}_{form1_owner_key}",
+                    )
+                    form1_address = st.text_area(
+                        "Address of installation 安裝地址",
+                        value=default_address,
+                        height=90,
+                        key=f"form1_installation_address_{selected_ws}_{form1_owner_key}",
+                    )
+
+                if not all(value for _, value in preview_items):
+                    st.warning("部分設備欄位在 Google Sheet 內是空白；該欄會留空，Owner ID 則會照常填入。")
+                if form1_owner_name.strip() and form1_address.strip():
+                    try:
+                        form1_pdf = generate_form1_pdf(
+                            form1_record,
+                            headers,
+                            form1_owner_key,
+                            form1_owner_name.strip(),
+                            form1_address.strip(),
+                        )
+                        st.download_button(
+                            "⬇️ 下載已填寫的表格一 PDF",
+                            data=form1_pdf,
+                            file_name=f"Form1_{form1_owner_key}.pdf",
+                            mime="application/pdf",
+                            type="primary",
+                            use_container_width=True,
+                            key=f"form1_download_{selected_ws}_{form1_owner_key}",
+                        )
+                    except Exception as error:
+                        st.error(f"無法產生表格一 PDF：{error}")
+                else:
+                    st.warning("擁有人姓名及安裝地址不可留空。")

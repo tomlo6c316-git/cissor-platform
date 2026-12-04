@@ -2,3 +2,4 @@ streamlit>=1.32.0
 pandas
 requests
 pypdf>=4.0.0
+reportlab>=4.0.0
