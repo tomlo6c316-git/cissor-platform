@@ -1,0 +1,62 @@
+name: Build Offline Android APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inject default config from GitHub Secrets
+        env:
+          GAS_URL: ${{ secrets.GAS_URL }}
+          API_TOKEN: ${{ secrets.API_TOKEN }}
+          PHOTO_GAS_URL: ${{ secrets.PHOTO_GAS_URL }}
+          PHOTO_API_TOKEN: ${{ secrets.PHOTO_API_TOKEN }}
+          DRIVE_FOLDER_ID: ${{ secrets.DRIVE_FOLDER_ID }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const cfg = {
+              gasUrl: process.env.GAS_URL || "",
+              apiToken: process.env.API_TOKEN || "",
+              photoGasUrl: process.env.PHOTO_GAS_URL || "",
+              photoApiToken: process.env.PHOTO_API_TOKEN || "",
+              driveFolderId: process.env.DRIVE_FOLDER_ID || "1TIsRB_0KxyjBj1Idpba3S2_dwJa21wU8"
+            };
+            fs.writeFileSync("www/config.js", "window.APP_DEFAULT_CONFIG = " + JSON.stringify(cfg) + ";\n");
+          '
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Install dependencies & sync Capacitor
+        run: |
+          npm install
+          npx cap add android
+          npx cap sync android
+
+      - name: Build Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwantai-cissor-platform-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
