@@ -1,0 +1,8 @@
+{
+  "appId": "com.kwantai.cissorplatform",
+  "appName": "鈞泰升降台",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https"
+  }
+}
