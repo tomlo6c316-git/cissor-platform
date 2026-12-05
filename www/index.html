@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>鈞泰升降台管理系統</title>
+  <style>
+    :root {
+      --bg: #f3f6fa;
+      --card: #ffffff;
+      --navy1: #152738;
+      --navy2: #20394d;
+      --border: #dce4ee;
+      --primary: #1a66cc;
+      --danger: #c62828;
+      --success: #1b7f4b;
+      --warn: #b26a00;
+      --text: #1c2733;
+      --muted: #5f7082;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Microsoft JhengHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding-bottom: 40px;
+    }
+    header {
+      background: linear-gradient(135deg, var(--navy1), var(--navy2));
+      color: #fff;
+      padding: 14px 16px;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.18);
+    }
+    .header-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    h1 { margin: 0; font-size: 1.15rem; }
+    .status-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 10px;
+      flex-wrap: wrap;
+    }
+    .badge {
+      font-size: 0.78rem;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-weight: 600;
+    }
+    .badge-online { background: #1e8e5a; color: #fff; }
+    .badge-offline { background: #c62828; color: #fff; }
+    .badge-pending { background: #e68a00; color: #fff; }
+    .header-controls {
+      display: flex;
+      gap: 8px;
+      margin-top: 10px;
+      flex-wrap: wrap;
+    }
+    .header-controls select {
+      flex: 1;
+      min-width: 140px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: none;
+      font-size: 0.92rem;
+    }
+    .btn {
+      border: none;
+      border-radius: 8px;
+      padding: 9px 14px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-sync { background: #26a66a; color: #fff; }
+    .btn-secondary { background: #e4ebf3; color: var(--text); }
+    .btn-danger { background: var(--danger); color: #fff; }
+    .btn-block { width: 100%; margin-top: 8px; }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    .container { max-width: 1100px; margin: 0 auto; padding: 12px; }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    @media (min-width: 680px) { .metrics { grid-template-columns: repeat(4, 1fr); } }
+    .metric-card {
+      background: linear-gradient(135deg, var(--navy1), var(--navy2));
+      border: 1px solid #35536d;
+      border-radius: 12px;
+      padding: 10px 12px;
+      color: #fff;
+    }
+    .metric-label { color: #bbcede; font-size: 0.78rem; }
+    .metric-value { font-size: 1.35rem; font-weight: 700; margin-top: 4px; }
+
+    .tabs {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 6px;
+      margin-bottom: 12px;
+      -webkit-overflow-scrolling: touch;
+    }
+    .tab-btn {
+      flex: 0 0 auto;
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 8px 13px;
+      font-size: 0.86rem;
+      font-weight: 600;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--primary);
+      color: #fff;
+      border-color: var(--primary);
+    }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      margin-bottom: 12px;
+    }
+    .card h2 { margin: 0 0 10px; font-size: 1rem; }
+    .field-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 10px;
+    }
+    @media (min-width: 640px) { .field-grid { grid-template-columns: 1fr 1fr; } }
+    label.field { display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; font-weight: 600; color: var(--muted); }
+    input[type="text"], input[type="password"], input[type="url"], select, textarea {
+      width: 100%;
+      padding: 9px 10px;
+      border: 1px solid #c9d5e3;
+      border-radius: 8px;
+      font-size: 0.94rem;
+      color: var(--text);
+      background: #fff;
+    }
+    .checkbox-row { display: flex; align-items: center; gap: 8px; font-size: 0.9rem; margin-bottom: 10px; }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.85rem; background: #fff; }
+    th, td { padding: 8px 10px; border-bottom: 1px solid #edf2f7; text-align: left; white-space: nowrap; }
+    td.wrap-cell { white-space: normal; min-width: 180px; }
+    th { background: #f6f9fc; color: var(--muted); font-weight: 700; position: sticky; top: 0; }
+    tr.clickable:hover { background: #f0f6ff; cursor: pointer; }
+
+    .alert {
+      padding: 10px 12px;
+      border-radius: 8px;
+      margin-bottom: 10px;
+      font-size: 0.88rem;
+      display: none;
+    }
+    .alert.show { display: block; }
+    .alert-ok { background: #e8f7ef; color: var(--success); border: 1px solid #b8e6cd; }
+    .alert-err { background: #fdecec; color: var(--danger); border: 1px solid #f5c2c2; }
+    .alert-info { background: #eef4ff; color: var(--primary); border: 1px solid #c8dcff; }
+    details summary { cursor: pointer; font-weight: 600; color: var(--primary); margin: 8px 0; }
+    pre.copy-box {
+      background: #f5f7fa;
+      border: 1px solid var(--border);
+      padding: 10px;
+      border-radius: 8px;
+      white-space: pre-wrap;
+      font-size: 0.84rem;
+    }
+    .muted { color: var(--muted); font-size: 0.82rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-top">
+      <h1>🏗️ 鈞泰升降台管理（離線版）</h1>
+      <span id="netBadge" class="badge badge-online">● 線上</span>
+    </div>
+    <div class="status-bar">
+      <span id="pendingBadge" class="badge badge-pending" style="display:none;">待同步：0 筆</span>
+      <span id="lastSyncText" style="font-size:0.78rem; color:#c8d8e8;">尚未同步</span>
+    </div>
+    <div class="header-controls">
+      <select id="sheetSelect"></select>
+      <button id="btnSync" class="btn btn-sync">🔄 同步 Sheet</button>
+    </div>
+  </header>
+
+  <div class="container">
+    <div id="globalAlert" class="alert"></div>
+    <div id="metricsRow" class="metrics"></div>
+
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="tab0">🏢 各樓層分佈</button>
+      <button class="tab-btn" data-tab="tab1">📱 快速單筆修改</button>
+      <button class="tab-btn" data-tab="tab2">📊 整表篩選</button>
+      <button class="tab-btn" data-tab="tab3">➕ 新增 / 覆蓋</button>
+      <button class="tab-btn" data-tab="tab5">📸 設備相片</button>
+      <button class="tab-btn" data-tab="tabSettings">⚙️ 連線設定</button>
+    </div>
+
+    <!-- Tab 0: 各樓層車輛分佈 -->
+    <section id="tab0" class="tab-panel active">
+      <div class="card">
+        <h2>🏢 各樓層統計</h2>
+        <label class="checkbox-row">
+          <input type="checkbox" id="onlyInSite" checked />
+          只顯示在場升降台 (In Site = Y)
+        </label>
+        <div id="floorSummaryCount" class="muted" style="margin-bottom:8px;"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>樓層</th><th>數量</th><th>Owner No. 清單</th></tr>
+            </thead>
+            <tbody id="floorSummaryBody"></tbody>
+          </table>
+        </div>
+        <details style="margin-top:10px;">
+          <summary>📋 複製樓層分佈文字清單（WhatsApp / Telegram 用）</summary>
+          <pre id="whatsappText" class="copy-box"></pre>
+          <button id="btnCopyWhatsapp" class="btn btn-secondary btn-block">一鍵複製文字</button>
+        </details>
+      </div>
+
+      <div class="card">
+        <h2>🚚 快速調動樓層</h2>
+        <p class="muted">離線時亦可直接調動，有訊號按「同步 Sheet」即會寫回 Remark 欄。</p>
+        <div class="field-grid">
+          <label class="field">選擇升降台
+            <select id="moveVehicleSelect"></select>
+          </label>
+          <label class="field">新樓層 / 位置
+            <select id="moveFloorSelect"></select>
+          </label>
+        </div>
+        <label class="field" id="customFloorWrap" style="margin-top:8px; display:none;">自訂樓層名稱
+          <input type="text" id="moveCustomFloor" placeholder="例如：B3、12F、天台" />
+        </label>
+        <button id="btnConfirmMove" class="btn btn-primary btn-block">📍 確認調動樓層</button>
+      </div>
+
+      <div class="card">
+        <h2>🔎 樓層設備清單</h2>
+        <label class="field" style="margin-bottom:8px;">查看樓層
+          <select id="floorDetailPick"></select>
+        </label>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Permit No.</th><th>Owner No.</th><th>Model</th><th>Remark</th><th>到期狀態</th><th>Exp. Date</th><th>在場</th></tr>
+            </thead>
+            <tbody id="floorDetailBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 1: 快速單筆修改 -->
+    <section id="tab1" class="tab-panel">
+      <div class="card">
+        <h2>📱 快速單筆修改</h2>
+        <label class="field">🔍 搜尋 Permit No. / Owner No. / S/N / 樓層
+          <input type="text" id="editSearch" placeholder="例如：BSL2652 或 8F 或 12" />
+        </label>
+        <label class="field" style="margin-top:8px;">選擇要修改的升降台
+          <select id="editVehicleSelect"></select>
+        </label>
+      </div>
+      <div class="card" id="editFormCard">
+        <h2 id="editFormTitle">編輯設備</h2>
+        <div id="editPriorityFields" class="field-grid"></div>
+        <details style="margin-top:10px;">
+          <summary>展開其他基本資料（Permit No.、Owner No.、型號、S/N 等）</summary>
+          <div id="editOtherFields" class="field-grid" style="margin-top:8px;"></div>
+        </details>
+        <button id="btnSaveSingle" class="btn btn-primary btn-block">💾 儲存修改（離線先暫存）</button>
+      </div>
+    </section>
+
+    <!-- Tab 2: 整表篩選 -->
+    <section id="tab2" class="tab-panel">
+      <div class="card">
+        <h2>📊 整表篩選（點擊任何一列即可跳轉修改）</h2>
+        <div class="field-grid">
+          <label class="field">按樓層 (Remark) 篩選
+            <input type="text" id="filterFloor" placeholder="例如：8F" />
+          </label>
+          <label class="field">到期狀態篩選
+            <select id="filterStatus"></select>
+          </label>
+          <label class="field">在場狀態篩選
+            <select id="filterSite"></select>
+          </label>
+        </div>
+        <div id="filterCount" class="muted" style="margin:8px 0;"></div>
+        <div class="table-wrap" style="max-height: 55vh;">
+          <table>
+            <thead id="allTableHead"></thead>
+            <tbody id="allTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: 新增 / 覆蓋 -->
+    <section id="tab3" class="tab-panel">
+      <div class="card">
+        <h2>➕ 新增 / 覆蓋升降台</h2>
+        <p class="muted">雙重唯一規則：Permit No. 與 Owner No. 皆為唯一。若已存在，將覆蓋該行有填寫的欄位（留空欄位保留舊值）。</p>
+        <div id="addFormFields" class="field-grid"></div>
+        <button id="btnSaveAdd" class="btn btn-primary btn-block">💾 儲存（重複自動覆蓋）</button>
+      </div>
+    </section>
+
+    <!-- Tab 5: 設備相片 -->
+    <section id="tab5" class="tab-panel">
+      <div class="card">
+        <h2>📸 設備相片統計與上載（需連線）</h2>
+        <button id="btnLoadPhotos" class="btn btn-secondary btn-block" style="margin-bottom:10px;">🔄 讀取 Drive 相片清單</button>
+        <div id="photoMetrics" class="muted" style="margin-bottom:8px;">尚未讀取相片清單。</div>
+        <div id="zeroPhotoWrap" style="display:none;">
+          <details open>
+            <summary id="zeroPhotoSummary">⚠️ 零相片設備清單</summary>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Permit No.</th><th>Owner No.</th><th>Model</th><th>位置</th></tr></thead>
+                <tbody id="zeroPhotoBody"></tbody>
+              </table>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>⬆️ 拍攝或選擇相片上載</h2>
+        <label class="field">選擇設備 (Owner No.)
+          <select id="photoOwnerSelect"></select>
+        </label>
+        <label class="field" style="margin-top:8px;">拍攝或從相簿選取（可多選，上限 8MB/張）
+          <input type="file" id="photoFileInput" accept="image/*" multiple />
+        </label>
+        <button id="btnUploadPhotos" class="btn btn-primary btn-block">⬆️ 上載相片至 Google Drive</button>
+      </div>
+    </section>
+
+    <!-- Settings -->
+    <section id="tabSettings" class="tab-panel">
+      <div class="card">
+        <h2>⚙️ 連線與同步設定</h2>
+        <p class="muted">若已在 GitHub Secrets 設定，這裡會自動預填；亦可隨時手動修改並保存在手機本地。</p>
+        <div class="field-grid">
+          <label class="field">Google Sheets GAS URL
+            <input type="url" id="cfgGasUrl" placeholder="https://script.google.com/macros/s/.../exec" />
+          </label>
+          <label class="field">Google Sheets API Token
+            <input type="password" id="cfgApiToken" />
+          </label>
+          <label class="field">相片用 Photo GAS URL（選填）
+            <input type="url" id="cfgPhotoGasUrl" placeholder="https://script.google.com/macros/s/.../exec" />
+          </label>
+          <label class="field">相片用 Photo API Token（選填）
+            <input type="password" id="cfgPhotoApiToken" />
+          </label>
+          <label class="field">Google Drive 資料夾 ID（選填）
+            <input type="text" id="cfgDriveFolderId" />
+          </label>
+        </div>
+        <button id="btnSaveConfig" class="btn btn-primary btn-block">💾 儲存設定並測試連線</button>
+      </div>
+
+      <div class="card">
+        <h2>📦 離線待同步佇列</h2>
+        <div id="queueList" class="muted">目前沒有待同步的離線修改。</div>
+        <button id="btnClearCache" class="btn btn-danger btn-block" style="margin-top:12px;">🗑️ 清除本地快取（不影響雲端）</button>
+      </div>
+    </section>
+  </div>
+
+  <script src="config.js" onerror="window.APP_DEFAULT_CONFIG={}"></script>
+  <script src="app.js"></script>
+</body>
+</html>
