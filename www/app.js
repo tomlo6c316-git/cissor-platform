@@ -1,4 +1,4 @@
-(() => {
+w(() => {
   const PERMIT_COL = "Permit No.";
   const OWNER_COL = "Owner No.";
   const IN_SITE_COL = "In Site Y(位置) / X";
@@ -820,4 +820,3 @@
     syncAll();
   }
 })();
-q
